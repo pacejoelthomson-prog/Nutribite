@@ -1573,8 +1573,13 @@ html.js .reveal-card.in .showcase-visual {
 
 /* 9:16 Vertical Mobile Layout (Native & Responsive) */
 @media (max-width: 860px) {
-  .menu-btn { display: grid; place-items: center; }
-  .nav { border-radius: 30px; height: 54px; width: calc(100% - 16px); padding: 0 10px 0 16px; }
+  .menu-btn { display: grid; place-items: center; width: 36px; height: 36px; flex-shrink: 0; }
+  .nav { border-radius: 30px; height: 54px; width: calc(100% - 16px); padding: 0 8px 0 14px; gap: 8px; }
+  .nav-actions { gap: 6px; flex-shrink: 0; }
+  .theme-dock { padding: 2px; }
+  .theme-dock-btn { height: 28px; padding: 0 8px; }
+  .theme-dock-icon { width: 14px; height: 14px; }
+  .theme-dock-btn.active .theme-dock-label { max-width: 42px; margin-left: 4px; }
   .nav-glider { display: none; }
   .nav-links {
     position: absolute; top: 62px; left: 0; right: 0; flex-direction: column; padding: 10px; border-radius: 24px;
@@ -2349,4 +2354,110 @@ html.dark .cta p {
 }
 html.dark .kword {
   color: #f1f5f9;
+}
+
+/* ==========================================================================
+   Segmented Expanding Theme Dock Pill (Screenshot Match)
+   ========================================================================== */
+.theme-dock {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px;
+  border-radius: 9999px;
+  background: #f1f5f9;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  gap: 2px;
+  flex-shrink: 0;
+  transition: all 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+}
+html.dark .theme-dock {
+  background: #111822;
+  border-color: rgba(255, 255, 255, 0.12);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.4);
+}
+.theme-dock-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 9999px;
+  border: none;
+  background: transparent;
+  color: #64748b;
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 0.84rem;
+  font-weight: 600;
+  line-height: 1;
+  outline: none;
+  transition: background-color 0.25s ease, color 0.25s ease, box-shadow 0.25s ease, transform 0.2s ease;
+}
+.theme-dock-btn:hover {
+  color: var(--ink);
+  background: rgba(0, 0, 0, 0.05);
+  transform: scale(1.04);
+}
+html.dark .theme-dock-btn {
+  color: #94a3b8;
+}
+html.dark .theme-dock-btn:hover {
+  color: #f1f5f9;
+  background: rgba(255, 255, 255, 0.08);
+  transform: scale(1.04);
+}
+.theme-dock-icon {
+  width: 16px;
+  height: 16px;
+  display: block;
+  flex-shrink: 0;
+}
+.theme-dock-label {
+  display: inline-block;
+  max-width: 0;
+  opacity: 0;
+  margin-left: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  vertical-align: middle;
+  transition: max-width 0.28s cubic-bezier(0.34, 1.56, 0.64, 1),
+              opacity 0.2s ease,
+              margin-left 0.2s ease;
+}
+.theme-dock-btn:hover .theme-dock-label {
+  max-width: 50px;
+  opacity: 0.85;
+  margin-left: 5px;
+}
+/* Active in light mode */
+html:not(.dark) .theme-dock-btn.active {
+  background: #ffffff;
+  color: #0f172a;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.12);
+  padding: 0 12px;
+}
+html:not(.dark) .theme-dock-btn.active .theme-dock-icon {
+  stroke: #f59e0b;
+}
+html:not(.dark) .theme-dock-btn.active .theme-dock-label {
+  max-width: 50px;
+  opacity: 1;
+  margin-left: 5px;
+  color: #0f172a;
+}
+/* Active in dark mode (exact match to Screenshot) */
+html.dark .theme-dock-btn.active {
+  background: #0f382c;
+  color: #34d399;
+  box-shadow: 0 1px 6px rgba(16, 185, 129, 0.25);
+  padding: 0 12px;
+}
+html.dark .theme-dock-btn.active .theme-dock-icon {
+  stroke: #34d399;
+}
+html.dark .theme-dock-btn.active .theme-dock-label {
+  max-width: 50px;
+  opacity: 1;
+  margin-left: 5px;
+  color: #34d399;
 }

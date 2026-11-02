@@ -197,6 +197,11 @@ const NB = (() => {
       btn.setAttribute("aria-label", isDark ? "Switch to light mode" : "Switch to dark mode");
       btn.setAttribute("title", isDark ? "Switch to light mode" : "Switch to dark mode");
     });
+    document.querySelectorAll(".theme-dock-btn").forEach((btn) => {
+      const isThisActive = (btn.dataset.theme === theme);
+      btn.classList.toggle("active", isThisActive);
+      btn.setAttribute("aria-pressed", isThisActive ? "true" : "false");
+    });
     document.querySelectorAll(".theme-inline-text").forEach((el) => {
       el.textContent = isDark ? "Light mode" : "Dark mode";
     });
@@ -246,16 +251,26 @@ const NB = (() => {
           </button>
         </div>
         <div class="nav-actions">
-          <button class="theme-btn" id="themeBtn" aria-label="${isDark ? "Switch to light mode" : "Switch to dark mode"}" title="${isDark ? "Switch to light mode" : "Switch to dark mode"}">
-            <span class="theme-icon theme-sun" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"></circle><line x1="12" y1="1" x2="12" y2="3"></line><line x1="12" y1="21" x2="12" y2="23"></line><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line><line x1="1" y1="12" x2="3" y2="12"></line><line x1="21" y1="12" x2="23" y2="12"></line><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line></svg></span>
-            <span class="theme-icon theme-moon" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg></span>
-          </button>
+          <div class="theme-dock" id="themeDock" role="toolbar" aria-label="Theme mode selection">
+            <button class="theme-dock-btn ${!isDark ? "active" : ""}" id="themeLightBtn" type="button" data-theme="light" aria-label="Light mode" aria-pressed="${!isDark ? "true" : "false"}" title="Light mode">
+              <svg class="theme-dock-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="5"></circle><line x1="12" y1="1" x2="12" y2="3"></line><line x1="12" y1="21" x2="12" y2="23"></line><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line><line x1="1" y1="12" x2="3" y2="12"></line><line x1="21" y1="12" x2="23" y2="12"></line><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line></svg>
+              <span class="theme-dock-label">Light</span>
+            </button>
+            <button class="theme-dock-btn ${isDark ? "active" : ""}" id="themeDarkBtn" type="button" data-theme="dark" aria-label="Dark mode" aria-pressed="${isDark ? "true" : "false"}" title="Dark mode">
+              <svg class="theme-dock-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg>
+              <span class="theme-dock-label">Dark</span>
+            </button>
+          </div>
           <a href="scan.html" class="btn btn-dark btn-sm nav-cta">${iconCamera} Scan Food</a>
           <button class="menu-btn" id="menuBtn" aria-label="Menu"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"></line><line x1="3" y1="12" x2="21" y2="12"></line><line x1="3" y1="18" x2="21" y2="18"></line></svg></button>
         </div>
       </nav></div>`;
 
-    document.getElementById("themeBtn")?.addEventListener("click", toggleTheme);
+    host.querySelectorAll(".theme-dock-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        applyTheme(btn.dataset.theme);
+      });
+    });
     document.getElementById("navThemeToggle")?.addEventListener("click", toggleTheme);
 
     const links = document.getElementById("navLinks");
@@ -386,6 +401,12 @@ const NB = (() => {
     document.querySelectorAll(".reveal, .reveal-card").forEach((el) => io.observe(el));
     initKword();
 
+    const host = document.getElementById("chrome");
+    if (host && (!host.children || host.children.length === 0)) {
+      const p = location.pathname.includes("scan") ? "scan" : location.pathname.includes("progress") ? "progress" : "home";
+      mountChrome(p);
+    }
+
     document.querySelectorAll(".back-to-top").forEach((btn) => {
       btn.addEventListener("click", (e) => {
         e.preventDefault();
@@ -411,4 +432,10 @@ if (typeof window !== "undefined") {
   window.BiteLens = NB;
   window.BL = NB;
   window.NB = NB;
+
+  const host = document.getElementById("chrome");
+  if (host && (!host.children || host.children.length === 0)) {
+    const p = location.pathname.includes("scan") ? "scan" : location.pathname.includes("progress") ? "progress" : "home";
+    NB.mountChrome(p);
+  }
 }

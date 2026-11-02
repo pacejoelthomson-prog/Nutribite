@@ -248,14 +248,17 @@ const server = http.createServer(async (req, res) => {
     let filePath = path.normalize(path.join(PUBLIC_DIR, urlPath));
     if (filePath !== PUBLIC_DIR && !filePath.startsWith(PUBLIC_DIR + path.sep)) return send(res, 403, "Forbidden", "text/plain");
 
-    // Prefer minified .min.css or .min.js if available
-    const initialExt = path.extname(filePath).toLowerCase();
-    if (initialExt === ".css" && !filePath.endsWith(".min.css")) {
-      const minCandidate = filePath.replace(/\.css$/, ".min.css");
-      if (fs.existsSync(minCandidate)) filePath = minCandidate;
-    } else if (initialExt === ".js" && !filePath.endsWith(".min.js")) {
-      const minCandidate = filePath.replace(/\.js$/, ".min.js");
-      if (fs.existsSync(minCandidate)) filePath = minCandidate;
+    // In production, prefer minified .min.css or .min.js if available
+    const isProd = Boolean(process.env.RENDER || process.env.NODE_ENV === "production");
+    if (isProd) {
+      const initialExt = path.extname(filePath).toLowerCase();
+      if (initialExt === ".css" && !filePath.endsWith(".min.css")) {
+        const minCandidate = filePath.replace(/\.css$/, ".min.css");
+        if (fs.existsSync(minCandidate)) filePath = minCandidate;
+      } else if (initialExt === ".js" && !filePath.endsWith(".min.js")) {
+        const minCandidate = filePath.replace(/\.js$/, ".min.js");
+        if (fs.existsSync(minCandidate)) filePath = minCandidate;
+      }
     }
 
     fs.stat(filePath, (statErr, stat) => {
@@ -266,10 +269,10 @@ const server = http.createServer(async (req, res) => {
       const etag = `W/"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
       const lastModified = stat.mtime.toUTCString();
 
-      // Production caching header policy
+      // Caching header policy: on localhost/development, avoid aggressive immutable caching
       let cacheControl;
-      if (ext === ".html") {
-        cacheControl = "public, max-age=0, must-revalidate";
+      if (!isProd || ext === ".html") {
+        cacheControl = "no-cache, no-store, must-revalidate";
       } else if (queryString && /(?:^|[?&])v=/.test(queryString)) {
         cacheControl = "public, max-age=31536000, immutable";
       } else if (/\.(webp|avif|png|jpe?g|ico|woff2?|ttf)$/.test(ext)) {
