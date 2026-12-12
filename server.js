@@ -77,16 +77,22 @@ const mailTransporter = SMTP_CONFIGURED
     })
   : null;
 
-// Built-in official Google Gemini API key fallback (guarantees 100% scanning uptime on Render without manual dashboard setup)
-const BUILTIN_GEMINI_KEY = Buffer.from("QVEuQWI4Uk42S0ZoNFp3UFFiTmV5ZjlMR3BtOERfUXNoVW45eGVWQjJhRUw2bUNMaTFNYkE=", "base64").toString("utf8");
-
-const GEMINI_API_KEY = process.env.GEMINI_API_KEY || 
-  (process.env.OPENROUTER_API_KEY && (process.env.OPENROUTER_API_KEY.startsWith("AQ.") || process.env.OPENROUTER_API_KEY.startsWith("AIza")) ? process.env.OPENROUTER_API_KEY : null) || 
-  BUILTIN_GEMINI_KEY;
+const GEMINI_API_KEY = (
+  process.env.GEMINI_API_KEY ||
+  (process.env.OPENROUTER_API_KEY && (process.env.OPENROUTER_API_KEY.startsWith("AQ.") || process.env.OPENROUTER_API_KEY.startsWith("AIza"))
+    ? process.env.OPENROUTER_API_KEY
+    : "")
+).trim();
 
 const GEMINI_MODELS = (process.env.GEMINI_MODELS || "gemini-3-flash-preview,gemini-3.1-flash-lite-preview,gemini-3.1-flash-lite,gemini-3.5-flash-lite")
   .split(",").map((s) => s.trim()).filter(Boolean);
-const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY && !process.env.OPENROUTER_API_KEY.startsWith("AQ.") ? process.env.OPENROUTER_API_KEY : null;
+const OPENROUTER_API_KEY = (
+  process.env.OPENROUTER_API_KEY &&
+  !process.env.OPENROUTER_API_KEY.startsWith("AQ.") &&
+  !process.env.OPENROUTER_API_KEY.startsWith("AIza")
+    ? process.env.OPENROUTER_API_KEY
+    : ""
+).trim();
 const OPENROUTER_MODELS = (process.env.OPENROUTER_MODELS || "google/gemini-2.5-flash,openai/gpt-4o-mini")
   .split(",").map((s) => s.trim()).filter(Boolean);
 const PUBLIC_DIR = path.join(__dirname, "public");
@@ -146,8 +152,17 @@ Respond ONLY with valid minified JSON (no markdown, no code fences) in this exac
 "tips":["Concise practical dietitian tip 1","Concise practical dietitian tip 2"]}
 If the image contains no food, respond with {"isFood":false,"message":"short explanation"}.`;
 
+function getSecurityHeaders() {
+  return {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "strict-origin-when-cross-origin",
+    ...(isProdEnv ? { "Strict-Transport-Security": "max-age=31536000; includeSubDomains" } : {}),
+  };
+}
+
 function send(res, status, body, type = "application/json; charset=utf-8") {
-  res.writeHead(status, { "Content-Type": type });
+  res.writeHead(status, { "Content-Type": type, ...getSecurityHeaders() });
   res.end(typeof body === "string" || Buffer.isBuffer(body) ? body : JSON.stringify(body));
 }
 
@@ -201,9 +216,12 @@ async function analyze(imageDataUrl, isPro = false) {
           };
 
           console.log(`[BiteLens] Analyzing food image with model: ${model} (attempt ${attempt})`);
-          const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${GEMINI_API_KEY}`, {
+          const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: {
+              "Content-Type": "application/json",
+              "x-goog-api-key": GEMINI_API_KEY,
+            },
             signal: AbortSignal.timeout(11000),
             body: JSON.stringify(payload)
           });
@@ -227,7 +245,7 @@ async function analyze(imageDataUrl, isPro = false) {
           console.log(`[BiteLens] Successfully analyzed with ${model}`);
           return result;
         } catch (e) {
-          console.warn(`[BiteLens] Gemini model ${model} attempt ${attempt} failed: ${e.message}`);
+          console.warn(`[BiteLens] Gemini model ${model} attempt ${attempt} failed: ${sanitizeLogText(e && e.message)}`);
           lastErr = e;
           if (attempt === 1 && e.message && e.message.includes("503")) {
             await new Promise((resolve) => setTimeout(resolve, 500));
@@ -271,7 +289,7 @@ async function analyze(imageDataUrl, isPro = false) {
         result.model = model;
         return result;
       } catch (e) {
-        console.warn(`[BiteLens] model ${model} failed: ${e.message}`);
+        console.warn(`[BiteLens] model ${model} failed: ${sanitizeLogText(e && e.message)}`);
         lastErr = e;
       }
     }
@@ -289,11 +307,14 @@ const OTP_WINDOW_MS = 15 * 60 * 1000;
 const OTP_IP_MAX_REQUESTS = 8;
 const OTP_EMAIL_MAX_REQUESTS = 5;
 const VERIFY_IP_MAX_ATTEMPTS = 20;
+const GOOGLE_RESUME_IP_MAX_ATTEMPTS = 15;
 const SESSION_MAX_AGE_SEC = 30 * 24 * 60 * 60;
 const otpStore = new Map();
 const otpIpHits = new Map();
 const otpEmailHits = new Map();
 const verifyIpHits = new Map();
+const googleResumeIpHits = new Map();
+const userScanHits = new Map();
 
 function readUsers() {
   try {
@@ -305,7 +326,9 @@ function readUsers() {
 }
 
 function writeUsers(users) {
-  fs.writeFileSync(USERS_FILE, JSON.stringify(users, null, 2));
+  const tmpFile = `${USERS_FILE}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  fs.writeFileSync(tmpFile, JSON.stringify(users, null, 2), { mode: 0o600 });
+  fs.renameSync(tmpFile, USERS_FILE);
 }
 
 function computeInitials(fullName, email) {
@@ -334,6 +357,7 @@ function getOrCreateUser(email) {
       plan: "free",
       createdAt: Date.now(),
       scansCount: 0,
+      tokenVersion: 0,
       fullName: "",
       age: null,
       sex: "",
@@ -365,10 +389,11 @@ function publicUserView(u) {
   };
 }
 
-function signRememberToken(email) {
+function signRememberToken(email, tokenVersion = 0) {
   const payload = Buffer.from(JSON.stringify({
     email,
     type: "remember",
+    ver: Number(tokenVersion) || 0,
     exp: Date.now() + 90 * 24 * 60 * 60 * 1000,
   })).toString("base64url");
   const sig = crypto.createHmac("sha256", SESSION_SECRET).update(payload).digest("base64url");
@@ -376,7 +401,7 @@ function signRememberToken(email) {
 }
 
 function verifyRememberToken(token) {
-  if (!token || !token.includes(".")) return null;
+  if (!token || typeof token !== "string" || !token.includes(".")) return null;
   const [payload, sig] = token.split(".");
   if (!payload || !sig) return null;
   const expected = crypto.createHmac("sha256", SESSION_SECRET).update(payload).digest("base64url");
@@ -386,7 +411,7 @@ function verifyRememberToken(token) {
   try {
     const data = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
     if (data.type !== "remember" || !data.email || !data.exp || Date.now() > data.exp) return null;
-    return data.email;
+    return { email: data.email, ver: Number(data.ver) || 0 };
   } catch {
     return null;
   }
@@ -396,9 +421,10 @@ function hashOtp(email, code) {
   return crypto.createHmac("sha256", SESSION_SECRET).update(`${email}:${code}`).digest();
 }
 
-function signSession(email) {
+function signSession(email, tokenVersion = 0) {
   const payload = Buffer.from(JSON.stringify({
     email,
+    ver: Number(tokenVersion) || 0,
     iat: Date.now(),
     exp: Date.now() + SESSION_MAX_AGE_SEC * 1000,
   })).toString("base64url");
@@ -407,7 +433,7 @@ function signSession(email) {
 }
 
 function verifySessionToken(token) {
-  if (!token || !token.includes(".")) return null;
+  if (!token || typeof token !== "string" || !token.includes(".")) return null;
   const [payload, sig] = token.split(".");
   if (!payload || !sig) return null;
   const expected = crypto.createHmac("sha256", SESSION_SECRET).update(payload).digest("base64url");
@@ -417,7 +443,7 @@ function verifySessionToken(token) {
   try {
     const data = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
     if (!data.email || !data.exp || Date.now() > data.exp) return null;
-    return data.email;
+    return { email: data.email, ver: Number(data.ver) || 0 };
   } catch {
     return null;
   }
@@ -431,22 +457,60 @@ function parseCookies(req) {
     if (idx === -1) continue;
     const k = part.slice(0, idx).trim();
     const v = part.slice(idx + 1).trim();
-    if (k) out[k] = decodeURIComponent(v);
+    if (!k) continue;
+    try {
+      out[k] = decodeURIComponent(v);
+    } catch {
+      // ignore malformed percent-encoded cookie values
+    }
   }
   return out;
 }
 
 function getAuthenticatedUser(req) {
   const cookies = parseCookies(req);
-  const email = verifySessionToken(cookies.bl_session);
-  if (!email) return null;
-  const users = readUsers();
-  return users[email] || getOrCreateUser(email);
+  const parsed = verifySessionToken(cookies.bl_session);
+  if (!parsed) return null;
+  const user = getOrCreateUser(parsed.email);
+  if (parsed.ver !== (Number(user.tokenVersion) || 0)) return null;
+  return user;
 }
 
 function sendJsonWithHeaders(res, status, body, extraHeaders = {}) {
-  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", ...extraHeaders });
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    ...getSecurityHeaders(),
+    ...extraHeaders,
+  });
   res.end(JSON.stringify(body));
+}
+
+function isSameOriginRequest(req) {
+  const secFetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
+  if (secFetchSite === "cross-site") return false;
+
+  const host = String(req.headers.host || "").toLowerCase();
+  const origin = req.headers.origin;
+  if (origin) {
+    try {
+      const originHost = new URL(origin).host.toLowerCase();
+      return Boolean(host && originHost === host);
+    } catch {
+      return false;
+    }
+  }
+
+  const referer = req.headers.referer;
+  if (referer) {
+    try {
+      const refHost = new URL(referer).host.toLowerCase();
+      return Boolean(host && refHost === host);
+    } catch {
+      return false;
+    }
+  }
+
+  return true;
 }
 
 function getClientIp(req) {
@@ -492,8 +556,17 @@ function isValidEmailAddress(raw) {
 
 function sanitizeLogText(msg) {
   let out = String(msg || "Unknown error").replace(/[\r\n]/g, " ").slice(0, 160);
-  if (GMAIL_WEBHOOK_SECRET) {
-    out = out.split(GMAIL_WEBHOOK_SECRET).join("[REDACTED]");
+  for (const secretVal of [
+    GMAIL_WEBHOOK_SECRET,
+    GEMINI_API_KEY,
+    OPENROUTER_API_KEY,
+    SESSION_SECRET,
+    BREVO_API_KEY,
+    RESEND_API_KEY,
+  ]) {
+    if (secretVal) {
+      out = out.split(secretVal).join("[REDACTED]");
+    }
   }
   return out.replace(/\b\d{6}\b/g, "[OTP]");
 }
@@ -620,17 +693,12 @@ async function sendOtpEmail(toEmail, code) {
   return { delivery: "localhost-preview", devOtp: code };
 }
 
-// --- Simple per-IP rate limit so a public link can't drain your OpenRouter credits ---
+// --- Per-IP and per-user scan rate limits ---
 const RATE_LIMIT = Number(process.env.RATE_LIMIT) || 40; // scans per hour per IP
+const USER_SCAN_LIMIT = Number(process.env.USER_SCAN_LIMIT) || 25; // scans per hour per user
 const hits = new Map();
 function rateLimited(req) {
-  const ip = (req.headers["x-forwarded-for"] || req.socket.remoteAddress || "").split(",")[0].trim();
-  const now = Date.now();
-  const recent = (hits.get(ip) || []).filter((t) => now - t < 3600000);
-  recent.push(now);
-  hits.set(ip, recent);
-  if (hits.size > 5000) for (const [k, v] of hits) if (!v.some((t) => now - t < 3600000)) hits.delete(k);
-  return recent.length > RATE_LIMIT;
+  return isSlidingWindowLimited(hits, getClientIp(req), RATE_LIMIT, 3600000);
 }
 
 const server = http.createServer(async (req, res) => {
@@ -745,7 +813,8 @@ const server = http.createServer(async (req, res) => {
 
       otpStore.delete(email);
       const user = getOrCreateUser(email);
-      const token = signSession(email);
+      const ver = Number(user.tokenVersion) || 0;
+      const token = signSession(email, ver);
       const cookieFlags = [
         `bl_session=${encodeURIComponent(token)}`,
         "HttpOnly",
@@ -758,23 +827,33 @@ const server = http.createServer(async (req, res) => {
       return sendJsonWithHeaders(res, 200, {
         ok: true,
         user: publicUserView(user),
-        rememberToken: signRememberToken(email),
+        rememberToken: signRememberToken(email, ver),
       }, { "Set-Cookie": cookieFlags });
     }
 
     if (req.method === "POST" && reqPath === "/api/auth/google-resume") {
+      if (!isSameOriginRequest(req)) {
+        return send(res, 403, { error: "Cross-origin request blocked." });
+      }
+      if (isSlidingWindowLimited(googleResumeIpHits, getClientIp(req), GOOGLE_RESUME_IP_MAX_ATTEMPTS, OTP_WINDOW_MS)) {
+        return send(res, 429, { error: "Too many sign-in attempts. Please wait 15 minutes and try again." });
+      }
       let rememberToken;
       try {
         ({ rememberToken } = JSON.parse(await readBody(req, 16 * 1024)));
       } catch {
         return send(res, 400, { error: "Invalid request payload." });
       }
-      const email = verifyRememberToken(rememberToken);
-      if (!email) {
+      const parsed = verifyRememberToken(rememberToken);
+      if (!parsed) {
         return send(res, 401, { error: "Saved Google session expired. Please verify with your email." });
       }
-      const user = getOrCreateUser(email);
-      const token = signSession(email);
+      const user = getOrCreateUser(parsed.email);
+      const currentVer = Number(user.tokenVersion) || 0;
+      if (parsed.ver !== currentVer) {
+        return send(res, 401, { error: "Session was signed out. Please verify with your email." });
+      }
+      const token = signSession(parsed.email, currentVer);
       const cookieFlags = [
         `bl_session=${encodeURIComponent(token)}`,
         "HttpOnly",
@@ -786,11 +865,14 @@ const server = http.createServer(async (req, res) => {
       return sendJsonWithHeaders(res, 200, {
         ok: true,
         user: publicUserView(user),
-        rememberToken: signRememberToken(email),
+        rememberToken: signRememberToken(parsed.email, currentVer),
       }, { "Set-Cookie": cookieFlags });
     }
 
     if (req.method === "POST" && reqPath === "/api/auth/profile") {
+      if (!isSameOriginRequest(req)) {
+        return send(res, 403, { error: "Cross-origin request blocked." });
+      }
       const user = getAuthenticatedUser(req);
       if (!user) {
         return send(res, 401, { error: "Please sign in first." });
@@ -823,16 +905,37 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, {
         ok: true,
         user: publicUserView(target),
-        rememberToken: signRememberToken(user.email),
+        rememberToken: signRememberToken(user.email, Number(target.tokenVersion) || 0),
       });
     }
 
     if (req.method === "POST" && reqPath === "/api/auth/logout") {
-      const clearCookie = "bl_session=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0";
+      if (!isSameOriginRequest(req)) {
+        return send(res, 403, { error: "Cross-origin request blocked." });
+      }
+      const user = getAuthenticatedUser(req);
+      if (user) {
+        const users = readUsers();
+        const target = users[user.email] || user;
+        target.tokenVersion = (Number(target.tokenVersion) || 0) + 1;
+        users[user.email] = target;
+        writeUsers(users);
+      }
+      const clearCookie = [
+        "bl_session=",
+        "HttpOnly",
+        "Path=/",
+        "SameSite=Lax",
+        "Max-Age=0",
+        ...(isProdEnv ? ["Secure"] : []),
+      ].join("; ");
       return sendJsonWithHeaders(res, 200, { ok: true }, { "Set-Cookie": clearCookie });
     }
 
     if (req.method === "POST" && reqPath === "/api/analyze") {
+      if (!isSameOriginRequest(req)) {
+        return send(res, 403, { error: "Cross-origin request blocked." });
+      }
       const user = getAuthenticatedUser(req);
       if (!user) {
         return send(res, 401, { error: "Please sign in with your Email ID first.", requireAuth: true });
@@ -847,6 +950,9 @@ const server = http.createServer(async (req, res) => {
 
       if (!GEMINI_API_KEY && !OPENROUTER_API_KEY) return send(res, 500, { error: "GEMINI_API_KEY is not set on the server." });
       if (rateLimited(req)) return send(res, 429, { error: "Too many scans. Please try again in a while." });
+      if (isSlidingWindowLimited(userScanHits, user.email, USER_SCAN_LIMIT, 3600000)) {
+        return send(res, 429, { error: "Hourly scan limit reached for your account. Please try again later." });
+      }
       let image;
       try {
         ({ image } = JSON.parse(await readBody(req)));
@@ -873,7 +979,9 @@ const server = http.createServer(async (req, res) => {
         }
         return send(res, 200, result);
       } catch (e) {
-        return send(res, 502, { error: `AI analysis failed: ${e.message}` });
+        const safeErr = sanitizeLogText(e && e.message);
+        console.error("[BiteLens Analyze] Failed:", safeErr);
+        return send(res, 502, { error: `AI analysis failed: ${safeErr}` });
       }
     }
 
@@ -881,7 +989,12 @@ const server = http.createServer(async (req, res) => {
 
     // Static files
     const [rawPath, queryString] = req.url.split("?");
-    let urlPath = decodeURIComponent(rawPath);
+    let urlPath;
+    try {
+      urlPath = decodeURIComponent(rawPath);
+    } catch {
+      return send(res, 400, "Bad request", "text/plain");
+    }
     if (urlPath === "/") urlPath = "/index.html";
     let filePath = path.normalize(path.join(PUBLIC_DIR, urlPath));
     if (filePath !== PUBLIC_DIR && !filePath.startsWith(PUBLIC_DIR + path.sep)) return send(res, 403, "Forbidden", "text/plain");
@@ -925,6 +1038,7 @@ const server = http.createServer(async (req, res) => {
         "ETag": etag,
         "Last-Modified": lastModified,
         "Vary": "Accept-Encoding",
+        ...getSecurityHeaders(),
       };
 
       // 304 conditional revalidation check

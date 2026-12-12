@@ -36,6 +36,9 @@
   const list = (arr) => (arr || []).map((t) => `<li>${NB.esc(t)}</li>`).join("");
   const pros = r.pros?.length ? r.pros : ["Provides energy and essential nutrients."];
   const cons = r.cons?.length ? r.cons : ["Enjoy in moderation as part of a balanced diet."];
+  const safeImgSrc = typeof r.image === "string" && /^data:image\/(png|jpe?g|webp|gif);base64,[a-zA-Z0-9+/=]+$/.test(r.image)
+    ? NB.esc(r.image)
+    : "";
 
   root.innerHTML = `
     <div class="res-top">
@@ -49,7 +52,7 @@
 
     <div class="res-grid">
       <div class="panel res-image">
-        <img src="${r.image}" alt="${NB.esc(r.foodName)}" />
+        ${safeImgSrc ? `<img src="${safeImgSrc}" alt="${NB.esc(r.foodName)}" />` : ""}
         <div class="res-meta">
           ${r.servingSize ? `<span class="badge"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:-1px;margin-right:4px"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 3"></path></svg>${NB.esc(r.servingSize)}</span>` : ""}
           ${r.confidence ? `<span class="badge green"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:-1px;margin-right:4px"><circle cx="12" cy="12" r="10"></circle><circle cx="12" cy="12" r="6"></circle><circle cx="12" cy="12" r="2"></circle></svg>${n(r.confidence)}% confidence</span>` : ""}

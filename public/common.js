@@ -853,7 +853,9 @@ const NB = (() => {
   }
 
   async function logout() {
+    const loggedOutEmail = authUser?.email;
     await fetch("/api/auth/logout", { method: "POST" }).catch(() => {});
+    if (loggedOutEmail) removeSavedAccount(loggedOutEmail);
     authUser = null;
     try { sessionStorage.removeItem("bitelens_auth_dismissed"); } catch {}
     renderNavAuth();
