@@ -43,10 +43,29 @@ const SESSION_SECRET = getSessionSecret();
 const GMAIL_USER = (process.env.GMAIL_USER || "").trim();
 const GMAIL_APP_PASSWORD = (process.env.GMAIL_APP_PASSWORD || "").replace(/\s+/g, "").trim();
 const GMAIL_WEBHOOK_URL = (process.env.GMAIL_WEBHOOK_URL || "").trim();
+const GMAIL_WEBHOOK_SECRET = (process.env.GMAIL_WEBHOOK_SECRET || "").trim();
 const BREVO_API_KEY = (process.env.BREVO_API_KEY || "").trim();
 const RESEND_API_KEY = (process.env.RESEND_API_KEY || "").trim();
+
+function isValidWebhookUrl(rawUrl) {
+  if (!rawUrl) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === "https:") return true;
+    if (!isProdEnv && parsed.protocol === "http:" && (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost")) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+const WEBHOOK_URL_VALID = isValidWebhookUrl(GMAIL_WEBHOOK_URL);
+const WEBHOOK_SECRET_VALID = GMAIL_WEBHOOK_SECRET.length >= 16;
+const WEBHOOK_CONFIGURED = Boolean(WEBHOOK_URL_VALID && WEBHOOK_SECRET_VALID);
 const SMTP_CONFIGURED = Boolean(GMAIL_USER && GMAIL_APP_PASSWORD && !GMAIL_USER.includes("your_gmail"));
-const GMAIL_CONFIGURED = Boolean(GMAIL_WEBHOOK_URL || BREVO_API_KEY || RESEND_API_KEY || SMTP_CONFIGURED);
+const GMAIL_CONFIGURED = Boolean(WEBHOOK_CONFIGURED || BREVO_API_KEY || RESEND_API_KEY || SMTP_CONFIGURED);
 
 const mailTransporter = SMTP_CONFIGURED
   ? nodemailer.createTransport({
@@ -266,9 +285,15 @@ const FREE_TRIAL_DAYS = 7;
 const OTP_TTL_MS = 10 * 60 * 1000;
 const OTP_COOLDOWN_MS = 30 * 1000;
 const OTP_MAX_ATTEMPTS = 5;
+const OTP_WINDOW_MS = 15 * 60 * 1000;
+const OTP_IP_MAX_REQUESTS = 8;
+const OTP_EMAIL_MAX_REQUESTS = 5;
+const VERIFY_IP_MAX_ATTEMPTS = 20;
 const SESSION_MAX_AGE_SEC = 30 * 24 * 60 * 60;
 const otpStore = new Map();
 const otpIpHits = new Map();
+const otpEmailHits = new Map();
+const verifyIpHits = new Map();
 
 function readUsers() {
   try {
@@ -424,17 +449,63 @@ function sendJsonWithHeaders(res, status, body, extraHeaders = {}) {
   res.end(JSON.stringify(body));
 }
 
-function otpIpLimited(req) {
-  const ip = (req.headers["x-forwarded-for"] || req.socket.remoteAddress || "").split(",")[0].trim();
+function getClientIp(req) {
+  const forwarded = isProdEnv && req.headers["x-forwarded-for"]
+    ? String(req.headers["x-forwarded-for"]).split(",")[0].trim()
+    : "";
+  return forwarded || req.socket.remoteAddress || "unknown";
+}
+
+function isSlidingWindowLimited(store, key, maxHits, windowMs) {
   const now = Date.now();
-  const recent = (otpIpHits.get(ip) || []).filter((t) => now - t < 15 * 60 * 1000);
-  if (recent.length >= 8) return true;
+  if (store.size > 5000) {
+    for (const [k, hits] of store.entries()) {
+      if (!hits.some((t) => now - t < windowMs)) store.delete(k);
+    }
+  }
+  const recent = (store.get(key) || []).filter((t) => now - t < windowMs);
+  if (recent.length >= maxHits) {
+    store.set(key, recent);
+    return true;
+  }
   recent.push(now);
-  otpIpHits.set(ip, recent);
+  store.set(key, recent);
   return false;
 }
 
+function otpIpLimited(req) {
+  return isSlidingWindowLimited(otpIpHits, getClientIp(req), OTP_IP_MAX_REQUESTS, OTP_WINDOW_MS);
+}
+
+function isValidEmailAddress(raw) {
+  if (typeof raw !== "string") return false;
+  const email = raw.trim();
+  if (!email || email.length > 180) return false;
+  if (/[\r\n,;<>\s]/.test(email)) return false;
+  const parts = email.split("@");
+  if (parts.length !== 2) return false;
+  const [local, domain] = parts;
+  if (!local || local.length > 64 || !domain || domain.length > 120) return false;
+  return /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+$/.test(local) &&
+    /^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+$/.test(domain);
+}
+
+function sanitizeLogText(msg) {
+  let out = String(msg || "Unknown error").replace(/[\r\n]/g, " ").slice(0, 160);
+  if (GMAIL_WEBHOOK_SECRET) {
+    out = out.split(GMAIL_WEBHOOK_SECRET).join("[REDACTED]");
+  }
+  return out.replace(/\b\d{6}\b/g, "[OTP]");
+}
+
 async function sendOtpEmail(toEmail, code) {
+  if (!isValidEmailAddress(toEmail)) {
+    throw new Error("Invalid recipient email address.");
+  }
+  if (!/^\d{6}$/.test(String(code || ""))) {
+    throw new Error("Invalid OTP format.");
+  }
+
   const subject = `Your BiteLens verification code: ${code}`;
   const textBody = `Your BiteLens verification code is ${code}. It expires in 10 minutes.\n\nSign in to access your 7-day live calorie tracking.\nIf you did not request this code, you can ignore this email.`;
   const htmlBody = `
@@ -449,15 +520,39 @@ async function sendOtpEmail(toEmail, code) {
 
   // 1. HTTPS Google Apps Script Gmail bridge (works on Render Free Tier & sends straight from your Gmail)
   if (GMAIL_WEBHOOK_URL) {
+    if (!WEBHOOK_URL_VALID) {
+      throw new Error("GMAIL_WEBHOOK_URL must be a valid HTTPS URL.");
+    }
+    if (!WEBHOOK_SECRET_VALID) {
+      throw new Error("GMAIL_WEBHOOK_SECRET is missing or shorter than 16 characters.");
+    }
+
     const r = await fetch(GMAIL_WEBHOOK_URL, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       signal: AbortSignal.timeout(12000),
-      body: JSON.stringify({ to: toEmail, subject, html: htmlBody, text: textBody, code }),
+      body: JSON.stringify({
+        secret: GMAIL_WEBHOOK_SECRET,
+        to: toEmail,
+        subject,
+        html: htmlBody,
+        text: textBody,
+      }),
     });
-    if (!r.ok) {
-      const msg = await r.text().catch(() => `HTTP ${r.status}`);
-      throw new Error(`Gmail webhook error: ${msg}`);
+
+    const rawText = await r.text().catch(() => "");
+    let respData = null;
+    try {
+      respData = rawText ? JSON.parse(rawText) : null;
+    } catch {
+      respData = null;
+    }
+
+    if (!r.ok || !respData || respData.ok !== true) {
+      const reason = respData && typeof respData.error === "string"
+        ? sanitizeLogText(respData.error)
+        : (r.ok ? "Invalid webhook response" : `HTTP ${r.status}`);
+      throw new Error(`Gmail webhook rejected request: ${reason}`);
     }
     return { delivery: "gmail" };
   }
@@ -519,9 +614,9 @@ async function sendOtpEmail(toEmail, code) {
   }
 
   if (isProdEnv) {
-    throw new Error("Email OTP sender is not configured on Render yet. Set GMAIL_WEBHOOK_URL or BREVO_API_KEY (or GMAIL_USER + GMAIL_APP_PASSWORD on paid Render) in Render Dashboard.");
+    throw new Error("Email OTP sender is not configured on Render yet. Set GMAIL_WEBHOOK_URL + GMAIL_WEBHOOK_SECRET or BREVO_API_KEY in Render Dashboard.");
   }
-  console.log(`\n[BiteLens Localhost OTP] Email: ${toEmail} | Code: ${code} (valid 10m)\n`);
+  console.log("[BiteLens Localhost OTP] Preview OTP generated (no external email provider configured).");
   return { delivery: "localhost-preview", devOtp: code };
 }
 
@@ -566,8 +661,11 @@ const server = http.createServer(async (req, res) => {
       } catch {
         return send(res, 400, { error: "Invalid request payload." });
       }
-      const email = String(emailRaw || "").trim().toLowerCase();
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email) || email.length > 180) {
+      if (typeof emailRaw !== "string") {
+        return send(res, 400, { error: "Please enter a valid email address." });
+      }
+      const email = emailRaw.trim().toLowerCase();
+      if (!isValidEmailAddress(email)) {
         return send(res, 400, { error: "Please enter a valid email address." });
       }
 
@@ -575,6 +673,9 @@ const server = http.createServer(async (req, res) => {
       if (existing && Date.now() - existing.lastSentAt < OTP_COOLDOWN_MS) {
         const waitSec = Math.ceil((OTP_COOLDOWN_MS - (Date.now() - existing.lastSentAt)) / 1000);
         return send(res, 429, { error: `Please wait ${waitSec}s before requesting another OTP.` });
+      }
+      if (isSlidingWindowLimited(otpEmailHits, email, OTP_EMAIL_MAX_REQUESTS, OTP_WINDOW_MS)) {
+        return send(res, 429, { error: "Too many OTP requests for this email. Please wait 15 minutes and try again." });
       }
 
       const code = String(crypto.randomInt(100000, 1000000));
@@ -596,22 +697,29 @@ const server = http.createServer(async (req, res) => {
           ...(mailResult.devOtp ? { devOtp: mailResult.devOtp } : {}),
         });
       } catch (err) {
-        console.error("[BiteLens Auth] Failed to send OTP email:", err.message);
+        const safeMsg = sanitizeLogText(err && err.message);
+        console.error("[BiteLens Auth] Failed to send OTP email:", safeMsg);
         otpStore.delete(email);
-        return send(res, 502, { error: `Could not send email OTP: ${err.message}` });
+        return send(res, 502, { error: `Could not send email OTP: ${safeMsg}` });
       }
     }
 
     if (req.method === "POST" && reqPath === "/api/auth/verify-otp") {
+      if (isSlidingWindowLimited(verifyIpHits, getClientIp(req), VERIFY_IP_MAX_ATTEMPTS, OTP_WINDOW_MS)) {
+        return send(res, 429, { error: "Too many verification attempts. Please wait 15 minutes and try again." });
+      }
       let emailRaw, codeRaw;
       try {
         ({ email: emailRaw, code: codeRaw } = JSON.parse(await readBody(req, 16 * 1024)));
       } catch {
         return send(res, 400, { error: "Invalid request payload." });
       }
-      const email = String(emailRaw || "").trim().toLowerCase();
+      if (typeof emailRaw !== "string") {
+        return send(res, 400, { error: "Enter a valid email and 6-digit OTP code." });
+      }
+      const email = emailRaw.trim().toLowerCase();
       const code = String(codeRaw || "").replace(/\s+/g, "");
-      if (!email || !/^\d{6}$/.test(code)) {
+      if (!isValidEmailAddress(email) || !/^\d{6}$/.test(code)) {
         return send(res, 400, { error: "Enter a valid email and 6-digit OTP code." });
       }
 
