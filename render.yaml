@@ -11,3 +11,13 @@ services:
         sync: false
       - key: GEMINI_MODELS
         value: gemini-3-flash-preview,gemini-3.1-flash-lite-preview,gemini-3.1-flash-lite,gemini-3.5-flash-lite
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: GMAIL_WEBHOOK_URL
+        sync: false
+      - key: GMAIL_USER
+        sync: false
+      - key: GMAIL_APP_PASSWORD
+        sync: false
+      - key: BREVO_API_KEY
+        sync: false

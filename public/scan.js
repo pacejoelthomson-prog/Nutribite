@@ -147,6 +147,10 @@
     try {
       const res = await fetch("/api/analyze", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ image }) });
       const data = await res.json().catch(() => ({}));
+      if (res.status === 401 && data.requireAuth) {
+        if (window.NB?.openAuthModal) window.NB.openAuthModal({ required: true });
+        throw new Error(data.error || "Please sign in with your Email ID first.");
+      }
       if (!res.ok) throw new Error(data.error || `Server error (${res.status})`);
       if (data.isFood === false) throw new Error(data.message || "No food detected. Try another photo.");
       const entry = NB.addEntry(data);

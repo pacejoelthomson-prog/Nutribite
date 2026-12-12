@@ -21,6 +21,19 @@
     const avg = logged.length ? Math.round(sum / logged.length) : 0;
     const today = totals[cur];
 
+    const user = NB.getUser ? NB.getUser() : null;
+    let banner = document.getElementById("trialBanner");
+    if (!banner) {
+      banner = document.createElement("div");
+      banner.id = "trialBanner";
+      $("#summary").parentNode.insertBefore(banner, $("#summary"));
+    }
+    banner.innerHTML = user
+      ? (user.plan === "pro"
+          ? `<div class="trial-banner pro"><strong>BiteLens Pro</strong> · ${NB.esc(user.email)} · Unlimited live tracking &amp; cooking oil analysis unlocked</div>`
+          : `<div class="trial-banner ${user.isTrialExpired ? "expired" : ""}"><strong>${user.isTrialExpired ? "7-Day Free Tracking Ended" : `Day ${user.daysUsed} of ${user.trialLimitDays} Free Live Tracking`}</strong> · Signed in as ${NB.esc(user.email)}${user.isTrialExpired ? " · Upgrade to Pro ($4.99/mo) to continue scanning" : " · Free accounts show 7 days of live tracking"}</div>`)
+      : "";
+
     $("#summary").innerHTML = `
       <div class="sum dark"><small>Today · Day ${cur}</small><strong>${today.calories.toLocaleString()}</strong><span>of ${goal} kcal goal</span></div>
       <div class="sum"><small>Daily average</small><strong>${avg.toLocaleString()}</strong><span>kcal per logged day</span></div>
@@ -74,4 +87,5 @@
     wrap.querySelectorAll("[data-del]").forEach((b) => b.addEventListener("click", () => { NB.deleteEntry(+b.dataset.del); render(); NB.toast("Food removed"); }));
   }
   render();
+  window.addEventListener("bitelens:auth", render);
 })();

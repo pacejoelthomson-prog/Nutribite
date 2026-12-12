@@ -86,6 +86,26 @@
       <div class="pc con"><h3><span class="dot">!</span>Disadvantages</h3><ul class="pc-list">${list(cons)}</ul></div>
     </div>
 
+    ${r.oilAnalysis ? `
+    <div class="panel oil-panel oil-pro">
+      <div class="oil-head">
+        <h3>Cooking Oil &amp; Hidden Fat Breakdown</h3>
+        <span class="badge green">Pro Feature</span>
+      </div>
+      <div class="oil-grid">
+        <div><small>Likely Oil / Fat Used</small><strong>${NB.esc(r.oilAnalysis.likelyType || "Minimal added oil")}</strong></div>
+        <div><small>Calories from Added Oil</small><strong>${n(r.oilAnalysis.estimatedCaloriesFromOil)} kcal</strong></div>
+      </div>
+      ${r.oilAnalysis.confidenceNote ? `<p class="oil-note">${NB.esc(r.oilAnalysis.confidenceNote)}</p>` : ""}
+    </div>` : r.oilLocked ? `
+    <div class="panel oil-panel oil-locked">
+      <div class="oil-head">
+        <h3>Which Type of Oil Is Used?</h3>
+        <span class="badge dark">Pro Exclusive</span>
+      </div>
+      <p class="oil-note">Free Email ID accounts include <strong>7-day live calorie &amp; macro tracking</strong>. Upgrade to <strong>BiteLens Pro ($4.99/mo)</strong> to identify cooking oil types (olive oil, butter, ghee, seed oils) and hidden fat calories.</p>
+    </div>` : ""}
+
     <div class="grid2">
       <div class="panel">
         <h3><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:-2px;margin-right:6px"><path d="M10 2v7.31"></path><path d="M14 9.3V2"></path><path d="M8.5 2h7"></path><path d="M14 9.3a6.5 6.5 0 1 1-4 0"></path><path d="M5.52 16h12.96"></path></svg>Nutrients &amp; minerals</h3>

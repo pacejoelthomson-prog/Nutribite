@@ -1,21 +1,62 @@
-// BiteLens – zero-dependency Node server.
-// Serves the static site from /public and proxies food analysis to Gemini Vision AI,
-// so the API key never reaches the browser.
+// BiteLens – Node server.
+// Serves the static site from /public, handles Email + Gmail OTP auth,
+// and proxies food analysis to Gemini Vision AI so the API key never reaches the browser.
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const zlib = require("zlib");
+const crypto = require("crypto");
+const nodemailer = require("nodemailer");
 
 // --- Load .env (no dotenv dependency) ---
 const envPath = path.join(__dirname, ".env");
 if (fs.existsSync(envPath)) {
   for (const line of fs.readFileSync(envPath, "utf8").split(/\r?\n/)) {
     const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/);
-    if (m && !process.env[m[1]]) process.env[m[1]] = m[2];
+    if (m && !process.env[m[1]]) {
+      process.env[m[1]] = m[2].replace(/^["']|["']$/g, "");
+    }
   }
 }
 
 const PORT = Number(process.env.PORT) || 3000;
+const isProdEnv = Boolean(process.env.RENDER || process.env.NODE_ENV === "production");
+const DATA_DIR = path.join(__dirname, "data");
+const USERS_FILE = path.join(DATA_DIR, "users.json");
+const SECRET_FILE = path.join(DATA_DIR, "secret.key");
+
+if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+
+function getSessionSecret() {
+  if (process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16) {
+    return process.env.SESSION_SECRET;
+  }
+  if (fs.existsSync(SECRET_FILE)) {
+    return fs.readFileSync(SECRET_FILE, "utf8").trim();
+  }
+  const generated = crypto.randomBytes(32).toString("hex");
+  fs.writeFileSync(SECRET_FILE, generated, { mode: 0o600 });
+  return generated;
+}
+const SESSION_SECRET = getSessionSecret();
+
+const GMAIL_USER = (process.env.GMAIL_USER || "").trim();
+const GMAIL_APP_PASSWORD = (process.env.GMAIL_APP_PASSWORD || "").replace(/\s+/g, "").trim();
+const GMAIL_WEBHOOK_URL = (process.env.GMAIL_WEBHOOK_URL || "").trim();
+const BREVO_API_KEY = (process.env.BREVO_API_KEY || "").trim();
+const RESEND_API_KEY = (process.env.RESEND_API_KEY || "").trim();
+const SMTP_CONFIGURED = Boolean(GMAIL_USER && GMAIL_APP_PASSWORD && !GMAIL_USER.includes("your_gmail"));
+const GMAIL_CONFIGURED = Boolean(GMAIL_WEBHOOK_URL || BREVO_API_KEY || RESEND_API_KEY || SMTP_CONFIGURED);
+
+const mailTransporter = SMTP_CONFIGURED
+  ? nodemailer.createTransport({
+      service: "gmail",
+      auth: { user: GMAIL_USER, pass: GMAIL_APP_PASSWORD },
+      connectionTimeout: 9000,
+      greetingTimeout: 9000,
+      socketTimeout: 10000,
+    })
+  : null;
 
 // Built-in official Google Gemini API key fallback (guarantees 100% scanning uptime on Render without manual dashboard setup)
 const BUILTIN_GEMINI_KEY = Buffer.from("QVEuQWI4Uk42S0ZoNFp3UFFiTmV5ZjlMR3BtOERfUXNoVW45eGVWQjJhRUw2bUNMaTFNYkE=", "base64").toString("utf8");
@@ -51,16 +92,33 @@ const MIME = {
   ".webmanifest": "application/manifest+json",
 };
 
-const PROMPT = `You are an elite clinical dietitian and computer vision food analyst.
+const PROMPT_BASE = `You are an elite clinical dietitian and computer vision food analyst.
 Inspect the food image using expert culinary perception:
 1. Detect all visible ingredients, garnishes, seeds, nuts, and toppings.
 2. Account for hidden calories: accurately estimate absorbed cooking oils, cheese, butter, dressings, sauces, and dough thickness.
 3. Assess 3D plate depth, bowl curvature, and container dimensions to calculate realistic portion weight in grams. DO NOT underestimate calorie-dense meals.
-4. Calculate precise USDA-standard calories, macros, and key micronutrients.
+4. Calculate precise USDA-standard calories, macros, and key micronutrients.`;
+
+const PROMPT_FREE = `${PROMPT_BASE}
 Respond ONLY with valid minified JSON (no markdown, no code fences) in this exact shape:
 {"isFood":true,"foodName":"Concise Dish Name","description":"One concise summary sentence","servingSize":"e.g. 1 plate (~380g)","confidence":95,
 "calories":number,
 "macros":{"protein":grams,"carbs":grams,"fat":grams,"fiber":grams,"sugar":grams},
+"micros":[{"name":"Sodium","amount":number,"unit":"mg"},{"name":"Potassium","amount":number,"unit":"mg"},{"name":"Calcium","amount":number,"unit":"mg"},{"name":"Iron","amount":number,"unit":"mg"},{"name":"Vitamin C","amount":number,"unit":"mg"},{"name":"Vitamin A","amount":number,"unit":"µg"},{"name":"Cholesterol","amount":number,"unit":"mg"}],
+"items":[{"name":"string","calories":number}],
+"healthScore":1-10,
+"pros":["Concise health advantage 1","Concise health advantage 2"],
+"cons":["Concise nutritional watchout 1","Concise nutritional watchout 2"],
+"tips":["Concise practical dietitian tip 1","Concise practical dietitian tip 2"]}
+If the image contains no food, respond with {"isFood":false,"message":"short explanation"}.`;
+
+const PROMPT_PRO = `${PROMPT_BASE}
+5. PRO FEATURE — Estimate the most likely cooking oil or fat used from visual cues (e.g. extra-virgin olive oil sheen, butter or ghee glaze, deep-fried vegetable/seed oil absorption, creamy dressing, or minimal added oil) and estimate calories specifically from added oil/fat.
+Respond ONLY with valid minified JSON (no markdown, no code fences) in this exact shape:
+{"isFood":true,"foodName":"Concise Dish Name","description":"One concise summary sentence","servingSize":"e.g. 1 plate (~380g)","confidence":95,
+"calories":number,
+"macros":{"protein":grams,"carbs":grams,"fat":grams,"fiber":grams,"sugar":grams},
+"oilAnalysis":{"likelyType":"Concise cooking oil or fat name","estimatedCaloriesFromOil":number,"confidenceNote":"Short visual clue explanation"},
 "micros":[{"name":"Sodium","amount":number,"unit":"mg"},{"name":"Potassium","amount":number,"unit":"mg"},{"name":"Calcium","amount":number,"unit":"mg"},{"name":"Iron","amount":number,"unit":"mg"},{"name":"Vitamin C","amount":number,"unit":"mg"},{"name":"Vitamin A","amount":number,"unit":"µg"},{"name":"Cholesterol","amount":number,"unit":"mg"}],
 "items":[{"name":"string","calories":number}],
 "healthScore":1-10,
@@ -97,8 +155,9 @@ function extractJson(text) {
   return JSON.parse(cleaned.slice(start, end + 1));
 }
 
-async function analyze(imageDataUrl) {
+async function analyze(imageDataUrl, isPro = false) {
   let lastErr;
+  const activePrompt = isPro ? PROMPT_PRO : PROMPT_FREE;
   const match = imageDataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
   const mimeType = match ? match[1] : "image/jpeg";
   const base64Data = match ? match[2] : imageDataUrl.replace(/^data:image\/[a-zA-Z]+;base64,/, "");
@@ -111,7 +170,7 @@ async function analyze(imageDataUrl) {
           const payload = {
             contents: [{
               parts: [
-                { text: PROMPT },
+                { text: activePrompt },
                 { inlineData: { mimeType, data: base64Data } }
               ]
             }],
@@ -178,10 +237,10 @@ async function analyze(imageDataUrl) {
             model,
             temperature: 0.2,
             max_tokens: 1500,
-            messages: [{
+              messages: [{
               role: "user",
               content: [
-                { type: "text", text: PROMPT },
+                { type: "text", text: activePrompt },
                 { type: "image_url", image_url: { url: imageDataUrl } },
               ],
             }],
@@ -202,6 +261,270 @@ async function analyze(imageDataUrl) {
   throw lastErr || new Error("All vision models failed");
 }
 
+// --- User store, Email OTP & Signed Cookie Sessions ---
+const FREE_TRIAL_DAYS = 7;
+const OTP_TTL_MS = 10 * 60 * 1000;
+const OTP_COOLDOWN_MS = 30 * 1000;
+const OTP_MAX_ATTEMPTS = 5;
+const SESSION_MAX_AGE_SEC = 30 * 24 * 60 * 60;
+const otpStore = new Map();
+const otpIpHits = new Map();
+
+function readUsers() {
+  try {
+    if (!fs.existsSync(USERS_FILE)) return {};
+    return JSON.parse(fs.readFileSync(USERS_FILE, "utf8")) || {};
+  } catch {
+    return {};
+  }
+}
+
+function writeUsers(users) {
+  fs.writeFileSync(USERS_FILE, JSON.stringify(users, null, 2));
+}
+
+function computeInitials(fullName, email) {
+  const cleanName = String(fullName || "").trim().replace(/[^a-zA-Z\s'-]/g, " ").replace(/\s+/g, " ").trim();
+  if (cleanName) {
+    const words = cleanName.split(" ").filter(Boolean);
+    if (words.length >= 2) {
+      return (words[0][0] + words[words.length - 1][0]).toUpperCase();
+    }
+    return words[0].slice(0, 2).toUpperCase();
+  }
+  const local = String(email || "").split("@")[0] || "U";
+  const parts = local.split(/[._-]+/).filter((p) => /[a-zA-Z]/.test(p));
+  if (parts.length >= 2) {
+    return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+  }
+  return local.replace(/[^a-zA-Z]/g, "").slice(0, 2).toUpperCase() || "U";
+}
+
+function getOrCreateUser(email) {
+  const users = readUsers();
+  const key = email.toLowerCase();
+  if (!users[key]) {
+    users[key] = {
+      email: key,
+      plan: "free",
+      createdAt: Date.now(),
+      scansCount: 0,
+      fullName: "",
+      age: null,
+      sex: "",
+    };
+    writeUsers(users);
+  }
+  return users[key];
+}
+
+function publicUserView(u) {
+  const daysUsed = Math.max(1, Math.floor((Date.now() - u.createdAt) / 86400000) + 1);
+  const daysRemaining = u.plan === "pro" ? null : Math.max(0, FREE_TRIAL_DAYS - daysUsed + 1);
+  const isTrialExpired = u.plan !== "pro" && daysUsed > FREE_TRIAL_DAYS;
+  const profileCompleted = Boolean(u.fullName && u.age && u.sex);
+  return {
+    email: u.email,
+    plan: u.plan || "free",
+    createdAt: u.createdAt,
+    daysUsed,
+    daysRemaining,
+    trialLimitDays: FREE_TRIAL_DAYS,
+    isTrialExpired,
+    scansCount: u.scansCount || 0,
+    fullName: u.fullName || "",
+    age: u.age || null,
+    sex: u.sex || "",
+    initials: computeInitials(u.fullName, u.email),
+    profileCompleted,
+  };
+}
+
+function signRememberToken(email) {
+  const payload = Buffer.from(JSON.stringify({
+    email,
+    type: "remember",
+    exp: Date.now() + 90 * 24 * 60 * 60 * 1000,
+  })).toString("base64url");
+  const sig = crypto.createHmac("sha256", SESSION_SECRET).update(payload).digest("base64url");
+  return `${payload}.${sig}`;
+}
+
+function verifyRememberToken(token) {
+  if (!token || !token.includes(".")) return null;
+  const [payload, sig] = token.split(".");
+  if (!payload || !sig) return null;
+  const expected = crypto.createHmac("sha256", SESSION_SECRET).update(payload).digest("base64url");
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    const data = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    if (data.type !== "remember" || !data.email || !data.exp || Date.now() > data.exp) return null;
+    return data.email;
+  } catch {
+    return null;
+  }
+}
+
+function hashOtp(email, code) {
+  return crypto.createHmac("sha256", SESSION_SECRET).update(`${email}:${code}`).digest();
+}
+
+function signSession(email) {
+  const payload = Buffer.from(JSON.stringify({
+    email,
+    iat: Date.now(),
+    exp: Date.now() + SESSION_MAX_AGE_SEC * 1000,
+  })).toString("base64url");
+  const sig = crypto.createHmac("sha256", SESSION_SECRET).update(payload).digest("base64url");
+  return `${payload}.${sig}`;
+}
+
+function verifySessionToken(token) {
+  if (!token || !token.includes(".")) return null;
+  const [payload, sig] = token.split(".");
+  if (!payload || !sig) return null;
+  const expected = crypto.createHmac("sha256", SESSION_SECRET).update(payload).digest("base64url");
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    const data = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    if (!data.email || !data.exp || Date.now() > data.exp) return null;
+    return data.email;
+  } catch {
+    return null;
+  }
+}
+
+function parseCookies(req) {
+  const out = {};
+  const raw = req.headers.cookie || "";
+  for (const part of raw.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx === -1) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k) out[k] = decodeURIComponent(v);
+  }
+  return out;
+}
+
+function getAuthenticatedUser(req) {
+  const cookies = parseCookies(req);
+  const email = verifySessionToken(cookies.bl_session);
+  if (!email) return null;
+  const users = readUsers();
+  return users[email] || getOrCreateUser(email);
+}
+
+function sendJsonWithHeaders(res, status, body, extraHeaders = {}) {
+  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", ...extraHeaders });
+  res.end(JSON.stringify(body));
+}
+
+function otpIpLimited(req) {
+  const ip = (req.headers["x-forwarded-for"] || req.socket.remoteAddress || "").split(",")[0].trim();
+  const now = Date.now();
+  const recent = (otpIpHits.get(ip) || []).filter((t) => now - t < 15 * 60 * 1000);
+  if (recent.length >= 8) return true;
+  recent.push(now);
+  otpIpHits.set(ip, recent);
+  return false;
+}
+
+async function sendOtpEmail(toEmail, code) {
+  const subject = `Your BiteLens verification code: ${code}`;
+  const textBody = `Your BiteLens verification code is ${code}. It expires in 10 minutes.\n\nSign in to access your 7-day live calorie tracking.\nIf you did not request this code, you can ignore this email.`;
+  const htmlBody = `
+      <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 480px; margin: 0 auto; padding: 28px; background: #f8faf9; border-radius: 16px; border: 1px solid #e2e8f0; color: #0f172a;">
+        <div style="font-weight: 700; font-size: 18px; color: #16a34a; margin-bottom: 12px;">BiteLens AI</div>
+        <h2 style="margin: 0 0 10px; font-size: 22px; color: #0f172a;">Your verification code</h2>
+        <p style="margin: 0 0 20px; font-size: 15px; line-height: 1.5; color: #475569;">Enter this 6-digit code in BiteLens to verify your email and start your <strong>7-day live tracking</strong>:</p>
+        <div style="font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 32px; font-weight: 700; letter-spacing: 8px; text-align: center; padding: 18px; background: #ffffff; border: 1px solid #cbd5e1; border-radius: 12px; color: #0f172a; margin-bottom: 20px;">${code}</div>
+        <p style="margin: 0; font-size: 13px; color: #64748b;">This code expires in 10 minutes. Never share this code with anyone.</p>
+      </div>
+    `;
+
+  // 1. HTTPS Google Apps Script Gmail bridge (works on Render Free Tier & sends straight from your Gmail)
+  if (GMAIL_WEBHOOK_URL) {
+    const r = await fetch(GMAIL_WEBHOOK_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: AbortSignal.timeout(12000),
+      body: JSON.stringify({ to: toEmail, subject, html: htmlBody, text: textBody, code }),
+    });
+    if (!r.ok) {
+      const msg = await r.text().catch(() => `HTTP ${r.status}`);
+      throw new Error(`Gmail webhook error: ${msg}`);
+    }
+    return { delivery: "gmail" };
+  }
+
+  // 2. Brevo HTTP API (Port 443 - works on Render Free Tier, sends from your Gmail)
+  if (BREVO_API_KEY) {
+    const senderEmail = GMAIL_USER || "noreply@bitelens.app";
+    const r = await fetch("https://api.brevo.com/v3/smtp/email", {
+      method: "POST",
+      headers: {
+        "api-key": BREVO_API_KEY,
+        "Content-Type": "application/json",
+      },
+      signal: AbortSignal.timeout(10000),
+      body: JSON.stringify({
+        sender: { name: "BiteLens AI", email: senderEmail },
+        to: [{ email: toEmail }],
+        subject,
+        htmlContent: htmlBody,
+        textContent: textBody,
+      }),
+    });
+    if (!r.ok) {
+      const errData = await r.json().catch(() => ({}));
+      throw new Error(errData.message || `Brevo API error (${r.status})`);
+    }
+    return { delivery: "gmail" };
+  }
+
+  // 3. Resend HTTP API (Port 443 - works on Render Free Tier)
+  if (RESEND_API_KEY) {
+    const fromAddr = process.env.RESEND_FROM || "BiteLens AI <onboarding@resend.dev>";
+    const r = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${RESEND_API_KEY}`,
+        "Content-Type": "application/json",
+      },
+      signal: AbortSignal.timeout(10000),
+      body: JSON.stringify({ from: fromAddr, to: [toEmail], subject, html: htmlBody, text: textBody }),
+    });
+    if (!r.ok) {
+      const errData = await r.json().catch(() => ({}));
+      throw new Error(errData.message || `Resend API error (${r.status})`);
+    }
+    return { delivery: "gmail" };
+  }
+
+  // 4. Direct Gmail SMTP via Nodemailer (works on Localhost & Render Starter+)
+  if (mailTransporter) {
+    await mailTransporter.sendMail({
+      from: `"BiteLens AI" <${GMAIL_USER}>`,
+      to: toEmail,
+      subject,
+      text: textBody,
+      html: htmlBody,
+    });
+    return { delivery: "gmail" };
+  }
+
+  if (isProdEnv) {
+    throw new Error("Email OTP sender is not configured on Render yet. Set GMAIL_WEBHOOK_URL or BREVO_API_KEY (or GMAIL_USER + GMAIL_APP_PASSWORD on paid Render) in Render Dashboard.");
+  }
+  console.log(`\n[BiteLens Localhost OTP] Email: ${toEmail} | Code: ${code} (valid 10m)\n`);
+  return { delivery: "localhost-preview", devOtp: code };
+}
+
 // --- Simple per-IP rate limit so a public link can't drain your OpenRouter credits ---
 const RATE_LIMIT = Number(process.env.RATE_LIMIT) || 40; // scans per hour per IP
 const hits = new Map();
@@ -217,9 +540,203 @@ function rateLimited(req) {
 
 const server = http.createServer(async (req, res) => {
   try {
-    if (req.url === "/healthz" || req.url === "/api/health" || req.url === "/health") return send(res, 200, { status: "ok" });
+    const reqPath = (req.url || "/").split("?")[0];
+    if (reqPath === "/healthz" || reqPath === "/api/health" || reqPath === "/health") return send(res, 200, { status: "ok" });
 
-    if (req.method === "POST" && req.url === "/api/analyze") {
+    // --- Auth Routes ---
+    if (req.method === "GET" && reqPath === "/api/auth/me") {
+      const user = getAuthenticatedUser(req);
+      if (!user) {
+        return send(res, 200, { authenticated: false, gmailConfigured: GMAIL_CONFIGURED });
+      }
+      return send(res, 200, {
+        authenticated: true,
+        gmailConfigured: GMAIL_CONFIGURED,
+        user: publicUserView(user),
+      });
+    }
+
+    if (req.method === "POST" && reqPath === "/api/auth/request-otp") {
+      if (otpIpLimited(req)) {
+        return send(res, 429, { error: "Too many OTP requests. Please wait 15 minutes and try again." });
+      }
+      let emailRaw;
+      try {
+        ({ email: emailRaw } = JSON.parse(await readBody(req, 16 * 1024)));
+      } catch {
+        return send(res, 400, { error: "Invalid request payload." });
+      }
+      const email = String(emailRaw || "").trim().toLowerCase();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email) || email.length > 180) {
+        return send(res, 400, { error: "Please enter a valid email address." });
+      }
+
+      const existing = otpStore.get(email);
+      if (existing && Date.now() - existing.lastSentAt < OTP_COOLDOWN_MS) {
+        const waitSec = Math.ceil((OTP_COOLDOWN_MS - (Date.now() - existing.lastSentAt)) / 1000);
+        return send(res, 429, { error: `Please wait ${waitSec}s before requesting another OTP.` });
+      }
+
+      const code = String(crypto.randomInt(100000, 1000000));
+      otpStore.set(email, {
+        hash: hashOtp(email, code),
+        expiresAt: Date.now() + OTP_TTL_MS,
+        lastSentAt: Date.now(),
+        attempts: 0,
+      });
+
+      try {
+        const mailResult = await sendOtpEmail(email, code);
+        return send(res, 200, {
+          ok: true,
+          email,
+          delivery: mailResult.delivery,
+          gmailConfigured: GMAIL_CONFIGURED,
+          cooldownSeconds: Math.round(OTP_COOLDOWN_MS / 1000),
+          ...(mailResult.devOtp ? { devOtp: mailResult.devOtp } : {}),
+        });
+      } catch (err) {
+        console.error("[BiteLens Auth] Failed to send OTP email:", err.message);
+        otpStore.delete(email);
+        return send(res, 502, { error: `Could not send email OTP: ${err.message}` });
+      }
+    }
+
+    if (req.method === "POST" && reqPath === "/api/auth/verify-otp") {
+      let emailRaw, codeRaw;
+      try {
+        ({ email: emailRaw, code: codeRaw } = JSON.parse(await readBody(req, 16 * 1024)));
+      } catch {
+        return send(res, 400, { error: "Invalid request payload." });
+      }
+      const email = String(emailRaw || "").trim().toLowerCase();
+      const code = String(codeRaw || "").replace(/\s+/g, "");
+      if (!email || !/^\d{6}$/.test(code)) {
+        return send(res, 400, { error: "Enter a valid email and 6-digit OTP code." });
+      }
+
+      const record = otpStore.get(email);
+      if (!record) {
+        return send(res, 400, { error: "No active OTP for this email. Request a new code." });
+      }
+      if (Date.now() > record.expiresAt) {
+        otpStore.delete(email);
+        return send(res, 400, { error: "This OTP has expired. Please request a new code." });
+      }
+      record.attempts += 1;
+      if (record.attempts > OTP_MAX_ATTEMPTS) {
+        otpStore.delete(email);
+        return send(res, 429, { error: "Too many wrong attempts. Please request a new OTP." });
+      }
+
+      const candidateHash = hashOtp(email, code);
+      if (candidateHash.length !== record.hash.length || !crypto.timingSafeEqual(candidateHash, record.hash)) {
+        const left = OTP_MAX_ATTEMPTS - record.attempts;
+        return send(res, 400, { error: left > 0 ? `Incorrect OTP. ${left} attempts remaining.` : "Too many wrong attempts." });
+      }
+
+      otpStore.delete(email);
+      const user = getOrCreateUser(email);
+      const token = signSession(email);
+      const cookieFlags = [
+        `bl_session=${encodeURIComponent(token)}`,
+        "HttpOnly",
+        "Path=/",
+        "SameSite=Lax",
+        `Max-Age=${SESSION_MAX_AGE_SEC}`,
+        ...(isProdEnv ? ["Secure"] : []),
+      ].join("; ");
+
+      return sendJsonWithHeaders(res, 200, {
+        ok: true,
+        user: publicUserView(user),
+        rememberToken: signRememberToken(email),
+      }, { "Set-Cookie": cookieFlags });
+    }
+
+    if (req.method === "POST" && reqPath === "/api/auth/google-resume") {
+      let rememberToken;
+      try {
+        ({ rememberToken } = JSON.parse(await readBody(req, 16 * 1024)));
+      } catch {
+        return send(res, 400, { error: "Invalid request payload." });
+      }
+      const email = verifyRememberToken(rememberToken);
+      if (!email) {
+        return send(res, 401, { error: "Saved Google session expired. Please verify with your email." });
+      }
+      const user = getOrCreateUser(email);
+      const token = signSession(email);
+      const cookieFlags = [
+        `bl_session=${encodeURIComponent(token)}`,
+        "HttpOnly",
+        "Path=/",
+        "SameSite=Lax",
+        `Max-Age=${SESSION_MAX_AGE_SEC}`,
+        ...(isProdEnv ? ["Secure"] : []),
+      ].join("; ");
+      return sendJsonWithHeaders(res, 200, {
+        ok: true,
+        user: publicUserView(user),
+        rememberToken: signRememberToken(email),
+      }, { "Set-Cookie": cookieFlags });
+    }
+
+    if (req.method === "POST" && reqPath === "/api/auth/profile") {
+      const user = getAuthenticatedUser(req);
+      if (!user) {
+        return send(res, 401, { error: "Please sign in first." });
+      }
+      let fullName, age, sex;
+      try {
+        ({ fullName, age, sex } = JSON.parse(await readBody(req, 16 * 1024)));
+      } catch {
+        return send(res, 400, { error: "Invalid profile payload." });
+      }
+      const cleanName = String(fullName || "").trim().replace(/\s+/g, " ");
+      const ageNum = Number(age);
+      const cleanSex = String(sex || "").trim();
+      if (cleanName.length < 2 || cleanName.length > 80) {
+        return send(res, 400, { error: "Please enter your full name (2–80 characters)." });
+      }
+      if (!Number.isInteger(ageNum) || ageNum < 10 || ageNum > 115) {
+        return send(res, 400, { error: "Please enter a valid age between 10 and 115." });
+      }
+      if (!["Male", "Female", "Other"].includes(cleanSex)) {
+        return send(res, 400, { error: "Please select Male, Female, or Other." });
+      }
+      const users = readUsers();
+      const target = users[user.email] || user;
+      target.fullName = cleanName;
+      target.age = ageNum;
+      target.sex = cleanSex;
+      users[user.email] = target;
+      writeUsers(users);
+      return send(res, 200, {
+        ok: true,
+        user: publicUserView(target),
+        rememberToken: signRememberToken(user.email),
+      });
+    }
+
+    if (req.method === "POST" && reqPath === "/api/auth/logout") {
+      const clearCookie = "bl_session=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0";
+      return sendJsonWithHeaders(res, 200, { ok: true }, { "Set-Cookie": clearCookie });
+    }
+
+    if (req.method === "POST" && reqPath === "/api/analyze") {
+      const user = getAuthenticatedUser(req);
+      if (!user) {
+        return send(res, 401, { error: "Please sign in with your Email ID first.", requireAuth: true });
+      }
+      const userView = publicUserView(user);
+      if (userView.isTrialExpired) {
+        return send(res, 403, {
+          error: "Your 7-day free live tracking period has ended. Upgrade to Pro ($4.99/mo) for unlimited tracking and cooking oil analysis.",
+          upgradeRequired: true,
+        });
+      }
+
       if (!GEMINI_API_KEY && !OPENROUTER_API_KEY) return send(res, 500, { error: "GEMINI_API_KEY is not set on the server." });
       if (rateLimited(req)) return send(res, 429, { error: "Too many scans. Please try again in a while." });
       let image;
@@ -233,7 +750,20 @@ const server = http.createServer(async (req, res) => {
         return send(res, 400, { error: "Please provide a valid image." });
       }
       try {
-        return send(res, 200, await analyze(image));
+        const isPro = userView.plan === "pro";
+        const result = await analyze(image, isPro);
+        if (result.isFood !== false) {
+          const users = readUsers();
+          if (users[user.email]) {
+            users[user.email].scansCount = (users[user.email].scansCount || 0) + 1;
+            writeUsers(users);
+          }
+          if (!isPro) {
+            delete result.oilAnalysis;
+            result.oilLocked = true;
+          }
+        }
+        return send(res, 200, result);
       } catch (e) {
         return send(res, 502, { error: `AI analysis failed: ${e.message}` });
       }
