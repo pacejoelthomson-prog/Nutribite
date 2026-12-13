@@ -320,11 +320,32 @@ const NB = (() => {
     initAuth();
   }
 
-  // --- Email + Gmail OTP Auth State, Remembered Google Accounts & Onboarding ---
+  // --- Email + Gmail OTP Auth State, Persistent Auto-Resume & Onboarding ---
   const SAVED_ACCOUNTS_KEY = "bitelens_saved_accounts";
+  const ACTIVE_ACCOUNT_KEY = "bitelens_active_account";
   let authUser = null;
   let authLoaded = false;
   let cooldownTimer = null;
+
+  function setActiveAccount(user, rememberToken) {
+    if (!user?.email || !rememberToken) return;
+    try {
+      localStorage.setItem(ACTIVE_ACCOUNT_KEY, JSON.stringify({ email: user.email, rememberToken }));
+    } catch {}
+  }
+
+  function getActiveAccount() {
+    try {
+      const obj = JSON.parse(localStorage.getItem(ACTIVE_ACCOUNT_KEY) || "null");
+      return obj && obj.email && obj.rememberToken ? obj : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function clearActiveAccount() {
+    try { localStorage.removeItem(ACTIVE_ACCOUNT_KEY); } catch {}
+  }
 
   function pickInitials(fullName, email) {
     const clean = String(fullName || "").trim().replace(/[^a-zA-Z\s'-]/g, " ").replace(/\s+/g, " ").trim();
@@ -354,6 +375,7 @@ const NB = (() => {
 
   function saveAccountLocally(user, rememberToken) {
     if (!user?.email || !rememberToken) return;
+    setActiveAccount(user, rememberToken);
     const list = getSavedAccounts().filter((a) => a.email !== user.email);
     list.unshift({
       email: user.email,
@@ -855,6 +877,7 @@ const NB = (() => {
   async function logout() {
     const loggedOutEmail = authUser?.email;
     await fetch("/api/auth/logout", { method: "POST" }).catch(() => {});
+    clearActiveAccount();
     if (loggedOutEmail) removeSavedAccount(loggedOutEmail);
     authUser = null;
     try { sessionStorage.removeItem("bitelens_auth_dismissed"); } catch {}
@@ -869,11 +892,40 @@ const NB = (() => {
   let authInitPromise = null;
   function initAuth() {
     if (authInitPromise) return authInitPromise;
-    authInitPromise = fetch("/api/auth/me")
+    authInitPromise = fetch("/api/auth/me", { credentials: "same-origin", cache: "no-store" })
       .then((r) => r.json())
-      .then((data) => {
+      .then(async (data) => {
+        if (data.authenticated && data.user) {
+          authUser = data.user;
+          if (data.rememberToken) saveAccountLocally(authUser, data.rememberToken);
+        } else {
+          const activeAcc = getActiveAccount();
+          if (activeAcc) {
+            try {
+              const resumeRes = await fetch("/api/auth/google-resume", {
+                method: "POST",
+                credentials: "same-origin",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ rememberToken: activeAcc.rememberToken }),
+              });
+              const resumed = await resumeRes.json().catch(() => ({}));
+              if (resumeRes.ok && resumed.user) {
+                authUser = resumed.user;
+                if (resumed.rememberToken) saveAccountLocally(authUser, resumed.rememberToken);
+              } else {
+                clearActiveAccount();
+                removeSavedAccount(activeAcc.email);
+                authUser = null;
+              }
+            } catch {
+              authUser = null;
+            }
+          } else {
+            authUser = null;
+          }
+        }
+
         authLoaded = true;
-        authUser = data.authenticated ? data.user : null;
         renderNavAuth();
         window.dispatchEvent(new CustomEvent("bitelens:auth", { detail: authUser }));
 

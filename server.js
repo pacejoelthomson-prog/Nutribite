@@ -310,8 +310,9 @@ const OTP_WINDOW_MS = 15 * 60 * 1000;
 const OTP_IP_MAX_REQUESTS = 8;
 const OTP_EMAIL_MAX_REQUESTS = 5;
 const VERIFY_IP_MAX_ATTEMPTS = 20;
-const GOOGLE_RESUME_IP_MAX_ATTEMPTS = 15;
-const SESSION_MAX_AGE_SEC = 30 * 24 * 60 * 60;
+const GOOGLE_RESUME_IP_MAX_ATTEMPTS = 60;
+const SESSION_MAX_AGE_SEC = 400 * 24 * 60 * 60; // Max persistent browser cookie age (~400d), refreshed on activity
+const TOKEN_TTL_MS = 10 * 365 * 24 * 60 * 60 * 1000; // Effectively forever until explicit logout
 const otpStore = new Map();
 const otpIpHits = new Map();
 const otpEmailHits = new Map();
@@ -481,26 +482,36 @@ function computeInitials(fullName, email) {
   return local.replace(/[^a-zA-Z]/g, "").slice(0, 2).toUpperCase() || "U";
 }
 
-function getOrCreateUser(email) {
+function getOrCreateUser(email, seed = null) {
   const users = readUsers();
   const key = email.toLowerCase();
+  let changed = false;
   if (!users[key]) {
     users[key] = {
       email: key,
       plan: "free",
-      createdAt: Date.now(),
+      createdAt: (seed && Number(seed.ca)) || Date.now(),
       lastLoginAt: null,
       lastSeenAt: null,
       loginCount: 0,
       isLoggedOut: false,
       scansCount: 0,
       tokenVersion: 0,
-      fullName: "",
-      age: null,
-      sex: "",
+      fullName: (seed && typeof seed.fn === "string" ? seed.fn : "") || "",
+      age: (seed && Number.isInteger(Number(seed.age)) ? Number(seed.age) : null),
+      sex: (seed && typeof seed.sex === "string" ? seed.sex : "") || "",
     };
-    writeUsers(users);
+    changed = true;
+  } else if (seed && !users[key].fullName && seed.fn) {
+    users[key].fullName = String(seed.fn).slice(0, 80);
+    if (Number.isInteger(Number(seed.age))) users[key].age = Number(seed.age);
+    if (typeof seed.sex === "string" && seed.sex) users[key].sex = seed.sex;
+    if (Number(seed.ca) && Number(seed.ca) < Number(users[key].createdAt || Date.now())) {
+      users[key].createdAt = Number(seed.ca);
+    }
+    changed = true;
   }
+  if (changed) writeUsers(users);
   return users[key];
 }
 
@@ -526,12 +537,34 @@ function publicUserView(u) {
   };
 }
 
-function signRememberToken(email, tokenVersion = 0) {
+function buildTokenSeed(u) {
+  if (!u) return {};
+  return {
+    fn: u.fullName || "",
+    age: u.age || null,
+    sex: u.sex || "",
+    ca: u.createdAt || Date.now(),
+  };
+}
+
+function buildSessionCookie(token) {
+  return [
+    `bl_session=${encodeURIComponent(token)}`,
+    "HttpOnly",
+    "Path=/",
+    "SameSite=Lax",
+    `Max-Age=${SESSION_MAX_AGE_SEC}`,
+    ...(isProdEnv ? ["Secure"] : []),
+  ].join("; ");
+}
+
+function signRememberToken(email, tokenVersion = 0, userSeed = null) {
   const payload = Buffer.from(JSON.stringify({
     email,
     type: "remember",
     ver: Number(tokenVersion) || 0,
-    exp: Date.now() + 90 * 24 * 60 * 60 * 1000,
+    ...(userSeed ? buildTokenSeed(userSeed) : {}),
+    exp: Date.now() + TOKEN_TTL_MS,
   })).toString("base64url");
   const sig = crypto.createHmac("sha256", SESSION_SECRET).update(payload).digest("base64url");
   return `${payload}.${sig}`;
@@ -548,7 +581,11 @@ function verifyRememberToken(token) {
   try {
     const data = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
     if (data.type !== "remember" || !data.email || !data.exp || Date.now() > data.exp) return null;
-    return { email: data.email, ver: Number(data.ver) || 0 };
+    return {
+      email: data.email,
+      ver: Number(data.ver) || 0,
+      seed: { fn: data.fn || "", age: data.age || null, sex: data.sex || "", ca: data.ca || null },
+    };
   } catch {
     return null;
   }
@@ -558,12 +595,13 @@ function hashOtp(email, code) {
   return crypto.createHmac("sha256", SESSION_SECRET).update(`${email}:${code}`).digest();
 }
 
-function signSession(email, tokenVersion = 0) {
+function signSession(email, tokenVersion = 0, userSeed = null) {
   const payload = Buffer.from(JSON.stringify({
     email,
     ver: Number(tokenVersion) || 0,
+    ...(userSeed ? buildTokenSeed(userSeed) : {}),
     iat: Date.now(),
-    exp: Date.now() + SESSION_MAX_AGE_SEC * 1000,
+    exp: Date.now() + TOKEN_TTL_MS,
   })).toString("base64url");
   const sig = crypto.createHmac("sha256", SESSION_SECRET).update(payload).digest("base64url");
   return `${payload}.${sig}`;
@@ -580,7 +618,11 @@ function verifySessionToken(token) {
   try {
     const data = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
     if (!data.email || !data.exp || Date.now() > data.exp) return null;
-    return { email: data.email, ver: Number(data.ver) || 0 };
+    return {
+      email: data.email,
+      ver: Number(data.ver) || 0,
+      seed: { fn: data.fn || "", age: data.age || null, sex: data.sex || "", ca: data.ca || null },
+    };
   } catch {
     return null;
   }
@@ -608,7 +650,7 @@ function getAuthenticatedUser(req) {
   const cookies = parseCookies(req);
   const parsed = verifySessionToken(cookies.bl_session);
   if (!parsed) return null;
-  const user = getOrCreateUser(parsed.email);
+  const user = getOrCreateUser(parsed.email, parsed.seed);
   if (parsed.ver !== (Number(user.tokenVersion) || 0)) return null;
   return user;
 }
@@ -1000,6 +1042,7 @@ const server = http.createServer(async (req, res) => {
         isProdEnv,
         gmailConfigured: GMAIL_CONFIGURED,
         geminiConfigured: Boolean(GEMINI_API_KEY || OPENROUTER_API_KEY),
+        sessionSecretConfigured: Boolean(process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16),
         summary: {
           totalSignedUpUsers: usersList.length,
           activeUsers15m,
@@ -1032,11 +1075,14 @@ const server = http.createServer(async (req, res) => {
         return send(res, 200, { authenticated: false, gmailConfigured: GMAIL_CONFIGURED });
       }
       const updatedUser = touchUserActivity(user.email);
-      return send(res, 200, {
+      const ver = Number(updatedUser.tokenVersion) || 0;
+      const refreshedToken = signSession(updatedUser.email, ver, updatedUser);
+      return sendJsonWithHeaders(res, 200, {
         authenticated: true,
         gmailConfigured: GMAIL_CONFIGURED,
         user: publicUserView(updatedUser),
-      });
+        rememberToken: signRememberToken(updatedUser.email, ver, updatedUser),
+      }, { "Set-Cookie": buildSessionCookie(refreshedToken), "Cache-Control": "no-store" });
     }
 
     if (req.method === "POST" && reqPath === "/api/auth/request-otp") {
@@ -1144,21 +1190,13 @@ const server = http.createServer(async (req, res) => {
       const user = touchUserActivity(email, { isLogin: true });
       recordAuthActivityEvent("OTP_VERIFIED", email, "Signed in with Gmail OTP");
       const ver = Number(user.tokenVersion) || 0;
-      const token = signSession(email, ver);
-      const cookieFlags = [
-        `bl_session=${encodeURIComponent(token)}`,
-        "HttpOnly",
-        "Path=/",
-        "SameSite=Lax",
-        `Max-Age=${SESSION_MAX_AGE_SEC}`,
-        ...(isProdEnv ? ["Secure"] : []),
-      ].join("; ");
+      const token = signSession(email, ver, user);
 
       return sendJsonWithHeaders(res, 200, {
         ok: true,
         user: publicUserView(user),
-        rememberToken: signRememberToken(email, ver),
-      }, { "Set-Cookie": cookieFlags });
+        rememberToken: signRememberToken(email, ver, user),
+      }, { "Set-Cookie": buildSessionCookie(token) });
     }
 
     if (req.method === "POST" && reqPath === "/api/auth/google-resume") {
@@ -1178,27 +1216,19 @@ const server = http.createServer(async (req, res) => {
       if (!parsed) {
         return send(res, 401, { error: "Saved Google session expired. Please verify with your email." });
       }
-      const user = getOrCreateUser(parsed.email);
+      const user = getOrCreateUser(parsed.email, parsed.seed);
       const currentVer = Number(user.tokenVersion) || 0;
       if (parsed.ver !== currentVer) {
         return send(res, 401, { error: "Session was signed out. Please verify with your email." });
       }
       const activeUser = touchUserActivity(parsed.email, { isLogin: true });
       recordAuthActivityEvent("GOOGLE_RESUME", parsed.email, "Resumed saved account");
-      const token = signSession(parsed.email, currentVer);
-      const cookieFlags = [
-        `bl_session=${encodeURIComponent(token)}`,
-        "HttpOnly",
-        "Path=/",
-        "SameSite=Lax",
-        `Max-Age=${SESSION_MAX_AGE_SEC}`,
-        ...(isProdEnv ? ["Secure"] : []),
-      ].join("; ");
+      const token = signSession(parsed.email, currentVer, activeUser);
       return sendJsonWithHeaders(res, 200, {
         ok: true,
         user: publicUserView(activeUser),
-        rememberToken: signRememberToken(parsed.email, currentVer),
-      }, { "Set-Cookie": cookieFlags });
+        rememberToken: signRememberToken(parsed.email, currentVer, activeUser),
+      }, { "Set-Cookie": buildSessionCookie(token) });
     }
 
     if (req.method === "POST" && reqPath === "/api/auth/profile") {
@@ -1237,11 +1267,13 @@ const server = http.createServer(async (req, res) => {
       users[user.email] = target;
       writeUsers(users);
       recordAuthActivityEvent("PROFILE_SAVED", user.email, `${cleanName} (${ageNum}, ${cleanSex})`);
-      return send(res, 200, {
+      const ver = Number(target.tokenVersion) || 0;
+      const refreshedToken = signSession(user.email, ver, target);
+      return sendJsonWithHeaders(res, 200, {
         ok: true,
         user: publicUserView(target),
-        rememberToken: signRememberToken(user.email, Number(target.tokenVersion) || 0),
-      });
+        rememberToken: signRememberToken(user.email, ver, target),
+      }, { "Set-Cookie": buildSessionCookie(refreshedToken) });
     }
 
     if (req.method === "POST" && reqPath === "/api/auth/logout") {

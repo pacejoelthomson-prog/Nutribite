@@ -131,6 +131,7 @@
     statusStrip.innerHTML = `
       <span class="adm-chip"><span class="adm-chip-dot ${data.gmailConfigured ? "" : "warn"}"></span>Gmail OTP: ${data.gmailConfigured ? "Configured" : "Not configured"}</span>
       <span class="adm-chip"><span class="adm-chip-dot ${data.geminiConfigured ? "" : "warn"}"></span>Gemini AI: ${data.geminiConfigured ? "Configured" : "Missing key"}</span>
+      <span class="adm-chip"><span class="adm-chip-dot ${data.sessionSecretConfigured || !data.isProdEnv ? "" : "warn"}"></span>Session Secret: ${data.sessionSecretConfigured ? "Persistent env" : (data.isProdEnv ? "Missing SESSION_SECRET env" : "Local key file")}</span>
       <span class="adm-chip">Environment: ${data.isProdEnv ? "Production (Render)" : "Localhost"}</span>
       <span class="adm-chip">Started: ${esc(new Date(data.serverStartedAt).toLocaleString())}</span>
     `;
