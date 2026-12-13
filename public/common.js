@@ -912,9 +912,11 @@ const NB = (() => {
               if (resumeRes.ok && resumed.user) {
                 authUser = resumed.user;
                 if (resumed.rememberToken) saveAccountLocally(authUser, resumed.rememberToken);
-              } else {
+              } else if (resumeRes.status === 401 || resumeRes.status === 400) {
                 clearActiveAccount();
                 removeSavedAccount(activeAcc.email);
+                authUser = null;
+              } else {
                 authUser = null;
               }
             } catch {
