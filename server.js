@@ -26,6 +26,16 @@ const USERS_FILE = path.join(DATA_DIR, "users.json");
 const METRICS_FILE = path.join(DATA_DIR, "metrics.json");
 const SECRET_FILE = path.join(DATA_DIR, "secret.key");
 const ADMIN_DASHBOARD_KEY = (process.env.ADMIN_DASHBOARD_KEY || "").trim();
+const OWNER_EMAILS = new Set(
+  (process.env.OWNER_EMAILS || "")
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean)
+);
+
+function isOwnerEmail(email) {
+  return OWNER_EMAILS.has(String(email || "").trim().toLowerCase());
+}
 
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 
@@ -701,7 +711,7 @@ function getOrCreateUser(email, seed = null) {
   if (!users[key]) {
     users[key] = {
       email: key,
-      plan: "free",
+      plan: isOwnerEmail(key) ? "pro" : "free",
       createdAt: (seed && Number(seed.ca)) || Date.now(),
       lastLoginAt: null,
       lastSeenAt: null,
@@ -723,18 +733,23 @@ function getOrCreateUser(email, seed = null) {
     }
     changed = true;
   }
+  if (isOwnerEmail(key) && users[key].plan !== "pro") {
+    users[key].plan = "pro";
+    changed = true;
+  }
   if (changed) writeUsers(users);
   return users[key];
 }
 
 function publicUserView(u) {
+  const effectivePlan = isOwnerEmail(u.email) ? "pro" : (u.plan || "free");
   const daysUsed = Math.max(1, Math.floor((Date.now() - u.createdAt) / 86400000) + 1);
-  const daysRemaining = u.plan === "pro" ? null : Math.max(0, FREE_TRIAL_DAYS - daysUsed + 1);
-  const isTrialExpired = u.plan !== "pro" && daysUsed > FREE_TRIAL_DAYS;
+  const daysRemaining = effectivePlan === "pro" ? null : Math.max(0, FREE_TRIAL_DAYS - daysUsed + 1);
+  const isTrialExpired = effectivePlan !== "pro" && daysUsed > FREE_TRIAL_DAYS;
   const profileCompleted = Boolean(u.fullName && u.age && u.sex);
   return {
     email: u.email,
-    plan: u.plan || "free",
+    plan: effectivePlan,
     createdAt: u.createdAt,
     daysUsed,
     daysRemaining,
