@@ -145,8 +145,20 @@
     let i = 0; loadingText.textContent = steps[0];
     const timer = setInterval(() => { i = Math.min(i + 1, steps.length - 1); loadingText.textContent = steps[i]; }, 1600);
     try {
-      const res = await fetch("/api/analyze", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ image }) });
-      const data = await res.json().catch(() => ({}));
+      let bt = window.NB?.getBotToken ? await window.NB.getBotToken(false) : "";
+      const sendScan = (token) => fetch("/api/analyze", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ image, botToken: token }),
+      });
+      let res = await sendScan(bt);
+      let data = await res.json().catch(() => ({}));
+      if (res.status === 403 && data.refreshBotToken && window.NB?.getBotToken) {
+        bt = await window.NB.getBotToken(true);
+        res = await sendScan(bt);
+        data = await res.json().catch(() => ({}));
+      }
       if (res.status === 401 && data.requireAuth) {
         if (window.NB?.openAuthModal) window.NB.openAuthModal({ required: true });
         throw new Error(data.error || "Please sign in with your Email ID first.");

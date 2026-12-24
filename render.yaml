@@ -13,8 +13,6 @@ services:
         value: gemini-3-flash-preview,gemini-3.1-flash-lite-preview,gemini-3.1-flash-lite,gemini-3.5-flash-lite
       - key: SESSION_SECRET
         generateValue: true
-      - key: ADMIN_DASHBOARD_KEY
-        sync: false
       - key: GMAIL_WEBHOOK_URL
         sync: false
       - key: GMAIL_WEBHOOK_SECRET

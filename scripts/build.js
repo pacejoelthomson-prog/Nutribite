@@ -27,7 +27,7 @@ async function build() {
   }
 
   // 2. Minify JS files
-  const jsFiles = ['common.js', 'bg3d.js', 'scan.js', 'progress.js', 'results.js', 'admin.js'];
+  const jsFiles = ['common.js', 'bg3d.js', 'scan.js', 'progress.js', 'results.js'];
   for (const file of jsFiles) {
     const filePath = path.join(publicDir, file);
     const code = fs.readFileSync(filePath, 'utf8');

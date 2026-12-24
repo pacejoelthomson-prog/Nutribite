@@ -326,6 +326,17 @@ const NB = (() => {
   let authUser = null;
   let authLoaded = false;
   let cooldownTimer = null;
+  let botToken = "";
+
+  async function ensureBotToken(forceRefresh = false) {
+    if (botToken && !forceRefresh) return botToken;
+    try {
+      const r = await fetch("/api/bot-token", { credentials: "same-origin", cache: "no-store" });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok && d.botToken) botToken = d.botToken;
+    } catch {}
+    return botToken;
+  }
 
   function setActiveAccount(user, rememberToken) {
     if (!user?.email || !rememberToken) return;
@@ -511,6 +522,7 @@ const NB = (() => {
           <form id="authEmailForm" class="auth-form">
             <label for="authEmailInput" class="sr-only">Email address</label>
             <input id="authEmailInput" type="email" class="auth-pill-input" placeholder="Email address" autocomplete="email" required />
+            <input id="authHpInput" type="text" name="company_website" tabindex="-1" autocomplete="off" aria-hidden="true" style="position:absolute;left:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;" />
             <p class="auth-msg" id="authEmailMsg" role="alert"></p>
             <button type="submit" class="auth-continue-btn" id="authSendBtn">Continue</button>
           </form>
@@ -574,6 +586,7 @@ const NB = (() => {
     const googleBtn = document.getElementById("authGoogleBtn");
     const savedAccountsBox = document.getElementById("authSavedAccounts");
     const emailInput = document.getElementById("authEmailInput");
+    const hpInput = document.getElementById("authHpInput");
     const otpInput = document.getElementById("authOtpInput");
     const nameInput = document.getElementById("authNameInput");
     const ageInput = document.getElementById("authAgeInput");
@@ -717,12 +730,20 @@ const NB = (() => {
       sendBtn.textContent = "Sending OTP…";
       resendBtn.disabled = true;
       try {
-        const res = await fetch("/api/auth/request-otp", {
+        let token = await ensureBotToken(false);
+        const sendReq = (bt) => fetch("/api/auth/request-otp", {
           method: "POST",
+          credentials: "same-origin",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ email }),
+          body: JSON.stringify({ email, _gotcha: hpInput ? hpInput.value : "", botToken: bt }),
         });
-        const data = await res.json().catch(() => ({}));
+        let res = await sendReq(token);
+        let data = await res.json().catch(() => ({}));
+        if (res.status === 403 && data.refreshBotToken) {
+          token = await ensureBotToken(true);
+          res = await sendReq(token);
+          data = await res.json().catch(() => ({}));
+        }
         if (!res.ok) throw new Error(data.error || "Could not send OTP.");
         pendingEmail = data.email || email;
         showModalStep("otp");
@@ -895,6 +916,7 @@ const NB = (() => {
     authInitPromise = fetch("/api/auth/me", { credentials: "same-origin", cache: "no-store" })
       .then((r) => r.json())
       .then(async (data) => {
+        if (data.botToken) botToken = data.botToken;
         if (data.authenticated && data.user) {
           authUser = data.user;
           if (data.rememberToken) saveAccountLocally(authUser, data.rememberToken);
@@ -1056,7 +1078,7 @@ const NB = (() => {
     onReady();
   }
 
-  return { currentDay, dayOf, dateOfDay, fmtDate, fmtTime, getLog, addEntry, deleteEntry, clearAll, dayTotals, activeDays, getGoal, setGoal, saveResult, loadResult, ring, setRing, countUp, toast, esc, mountChrome, applyRatioMode, getTheme, setTheme: applyTheme, toggleTheme, initKword, initLenis, lenis: () => lenisInstance, getUser: () => authUser, openAuthModal, closeAuthModal, logout, initAuth };
+  return { currentDay, dayOf, dateOfDay, fmtDate, fmtTime, getLog, addEntry, deleteEntry, clearAll, dayTotals, activeDays, getGoal, setGoal, saveResult, loadResult, ring, setRing, countUp, toast, esc, mountChrome, applyRatioMode, getTheme, setTheme: applyTheme, toggleTheme, initKword, initLenis, lenis: () => lenisInstance, getUser: () => authUser, getBotToken: ensureBotToken, openAuthModal, closeAuthModal, logout, initAuth };
 })();
 
 if (typeof window !== "undefined") {
