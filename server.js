@@ -23,7 +23,9 @@ const PORT = Number(process.env.PORT) || 3000;
 const isProdEnv = Boolean(process.env.RENDER || process.env.NODE_ENV === "production");
 const DATA_DIR = path.join(__dirname, "data");
 const USERS_FILE = path.join(DATA_DIR, "users.json");
+const METRICS_FILE = path.join(DATA_DIR, "metrics.json");
 const SECRET_FILE = path.join(DATA_DIR, "secret.key");
+const ADMIN_DASHBOARD_KEY = (process.env.ADMIN_DASHBOARD_KEY || "").trim();
 
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 
@@ -324,6 +326,25 @@ const globalOtpHits = [];
 const globalScanHits = [];
 const botTokenIpHits = new Map();
 const botJail = new Map();
+const adminLoginHits = new Map();
+const adminLoginFailures = new Map(); // ip -> { count, lockedUntil, lastFailedAt }
+const ADMIN_LOGIN_MAX_FAILURES = 5;
+const ADMIN_LOGIN_LOCKOUT_MS = 15 * 60 * 1000;
+// Strict CSP for the owner admin page only: scripts/connect/images stay
+// same-origin, Google Fonts is allowed for Urbanist, and the admin page's
+// own <style> block is the only reason style-src keeps 'unsafe-inline'.
+const ADMIN_CONTENT_SECURITY_POLICY = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "connect-src 'self'",
+  "img-src 'self' data:",
+  "style-src 'self' https://fonts.googleapis.com 'unsafe-inline'",
+  "font-src 'self' https://fonts.gstatic.com",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "frame-ancestors 'none'",
+  "form-action 'self'",
+].join("; ");
 
 function writeJsonAtomic(filePath, data) {
   const tmpFile = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
@@ -342,6 +363,318 @@ function readUsers() {
 
 function writeUsers(users) {
   writeJsonAtomic(USERS_FILE, users);
+}
+
+// --- Owner admin metrics (live server data only; never stores OTP codes/secrets) ---
+const ADMIN_EVENT_TYPES = new Set([
+  "OTP_REQUESTED",
+  "OTP_SENT_GMAIL",
+  "OTP_FAILED",
+  "OTP_VERIFIED",
+  "FOOD_SCAN",
+  "BOT_BLOCKED",
+  "LOGOUT",
+]);
+const ADMIN_EVENTS_CAP = 500;
+
+function defaultMetrics() {
+  return {
+    version: 1,
+    counters: {
+      otpRequests: 0,
+      otpDeliveredGmail: 0,
+      otpVerified: 0,
+      otpFailed: 0,
+      foodScans: 0,
+      botBlocked: 0,
+    },
+    otpByEmail: {},
+    events: [],
+  };
+}
+
+function readMetrics() {
+  try {
+    if (!fs.existsSync(METRICS_FILE)) return defaultMetrics();
+    const parsed = JSON.parse(fs.readFileSync(METRICS_FILE, "utf8")) || {};
+    const base = defaultMetrics();
+    return {
+      version: 1,
+      counters: { ...base.counters, ...(parsed.counters || {}) },
+      otpByEmail: parsed.otpByEmail && typeof parsed.otpByEmail === "object" ? parsed.otpByEmail : {},
+      events: Array.isArray(parsed.events) ? parsed.events.slice(-ADMIN_EVENTS_CAP) : [],
+    };
+  } catch {
+    return defaultMetrics();
+  }
+}
+
+function writeMetrics(metrics) {
+  writeJsonAtomic(METRICS_FILE, metrics);
+}
+
+function scrubAdminText(value, maxLen = 120) {
+  return sanitizeLogText(String(value || "")).slice(0, maxLen);
+}
+
+function recordAdminEvent(type, email = "", status = "", reason = "") {
+  if (!ADMIN_EVENT_TYPES.has(type)) return;
+  try {
+    const metrics = readMetrics();
+    const now = Date.now();
+    const cleanEmail = isValidEmailAddress(String(email || "").trim().toLowerCase())
+      ? String(email).trim().toLowerCase()
+      : "";
+    const cleanStatus = scrubAdminText(status, 48);
+    const cleanReason = scrubAdminText(reason, 120);
+
+    if (type === "OTP_REQUESTED") metrics.counters.otpRequests += 1;
+    if (type === "OTP_SENT_GMAIL") metrics.counters.otpDeliveredGmail += 1;
+    if (type === "OTP_FAILED") metrics.counters.otpFailed += 1;
+    if (type === "OTP_VERIFIED") metrics.counters.otpVerified += 1;
+    if (type === "FOOD_SCAN") metrics.counters.foodScans += 1;
+    if (type === "BOT_BLOCKED") metrics.counters.botBlocked += 1;
+
+    if (cleanEmail && type.startsWith("OTP_")) {
+      const row = metrics.otpByEmail[cleanEmail] || {
+        email: cleanEmail,
+        count: 0,
+        delivered: 0,
+        verified: 0,
+        failed: 0,
+        latestStatus: "",
+        latestAt: null,
+      };
+      if (type === "OTP_REQUESTED") row.count += 1;
+      if (type === "OTP_SENT_GMAIL") row.delivered += 1;
+      if (type === "OTP_VERIFIED") row.verified += 1;
+      if (type === "OTP_FAILED") row.failed += 1;
+      row.latestStatus = cleanStatus || type.toLowerCase();
+      row.latestAt = now;
+      metrics.otpByEmail[cleanEmail] = row;
+    }
+
+    metrics.events.push({
+      id: crypto.randomBytes(6).toString("hex"),
+      type,
+      ...(cleanEmail ? { email: cleanEmail } : {}),
+      ...(cleanStatus ? { status: cleanStatus } : {}),
+      ...(cleanReason ? { reason: cleanReason } : {}),
+      at: now,
+    });
+    metrics.events = metrics.events.slice(-ADMIN_EVENTS_CAP);
+    writeMetrics(metrics);
+  } catch {
+    // Metrics must never break auth, scans, or bot protection.
+  }
+}
+
+function updateUserActivity(email, { login = false } = {}) {
+  try {
+    const key = String(email || "").trim().toLowerCase();
+    if (!key) return null;
+    const users = readUsers();
+    const target = users[key];
+    if (!target) return null;
+    const now = Date.now();
+    const stale = !target.lastSeenAt || now - Number(target.lastSeenAt) >= 60000;
+    if (!login && !stale && target.isLoggedOut === false) return target;
+    target.lastSeenAt = now;
+    target.isLoggedOut = false;
+    if (login) {
+      target.loginCount = (Number(target.loginCount) || 0) + 1;
+      target.lastLoginAt = now;
+    } else if (!target.lastLoginAt) {
+      target.lastLoginAt = now;
+    }
+    users[key] = target;
+    writeUsers(users);
+    return target;
+  } catch {
+    return null;
+  }
+}
+
+function isAdminConfigured() {
+  return typeof ADMIN_DASHBOARD_KEY === "string" && ADMIN_DASHBOARD_KEY.length >= 8;
+}
+
+function adminKeyMatches(candidate) {
+  if (!isAdminConfigured() || typeof candidate !== "string" || !candidate) return false;
+  const candidateDigest = crypto.createHash("sha256").update(candidate).digest();
+  const configuredDigest = crypto.createHash("sha256").update(ADMIN_DASHBOARD_KEY).digest();
+  return crypto.timingSafeEqual(candidateDigest, configuredDigest);
+}
+
+function adminLoginLockoutRemainingMs(req) {
+  const ip = getClientIp(req);
+  const entry = adminLoginFailures.get(ip);
+  if (!entry || !entry.lockedUntil) return 0;
+  const remaining = entry.lockedUntil - Date.now();
+  if (remaining <= 0) {
+    adminLoginFailures.delete(ip);
+    return 0;
+  }
+  return remaining;
+}
+
+function recordAdminLoginFailure(req) {
+  const ip = getClientIp(req);
+  const now = Date.now();
+  if (adminLoginFailures.size > 5000) {
+    for (const [k, v] of adminLoginFailures.entries()) {
+      if ((!v.lockedUntil || now > v.lockedUntil) && now - (v.lastFailedAt || 0) > ADMIN_LOGIN_LOCKOUT_MS) {
+        adminLoginFailures.delete(k);
+      }
+    }
+  }
+  let entry = adminLoginFailures.get(ip);
+  // A stale, unlocked failure streak expires instead of accumulating forever.
+  if (!entry || (!entry.lockedUntil && now - (entry.lastFailedAt || 0) > ADMIN_LOGIN_LOCKOUT_MS)) {
+    entry = { count: 0, lockedUntil: 0, lastFailedAt: 0 };
+  }
+  entry.count += 1;
+  entry.lastFailedAt = now;
+  if (entry.count >= ADMIN_LOGIN_MAX_FAILURES) {
+    entry.lockedUntil = now + ADMIN_LOGIN_LOCKOUT_MS;
+  }
+  adminLoginFailures.set(ip, entry);
+  return entry;
+}
+
+function clearAdminLoginFailures(req) {
+  adminLoginFailures.delete(getClientIp(req));
+}
+
+const ADMIN_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+
+function signAdminSession() {
+  const payload = Buffer.from(JSON.stringify({
+    type: "admin",
+    iat: Date.now(),
+    exp: Date.now() + ADMIN_SESSION_TTL_MS,
+  })).toString("base64url");
+  const sig = crypto.createHmac("sha256", SESSION_SECRET).update(`admin:${payload}`).digest("base64url");
+  return `${payload}.${sig}`;
+}
+
+function verifyAdminSession(token) {
+  if (!isAdminConfigured() || !token || typeof token !== "string" || !token.includes(".")) return false;
+  const [payload, sig] = token.split(".");
+  if (!payload || !sig) return false;
+  const expected = crypto.createHmac("sha256", SESSION_SECRET).update(`admin:${payload}`).digest("base64url");
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+  try {
+    const data = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    return data.type === "admin" && Number(data.exp) > Date.now();
+  } catch {
+    return false;
+  }
+}
+
+function buildAdminCookie(token) {
+  return [
+    `bl_admin=${encodeURIComponent(token)}`,
+    "HttpOnly",
+    "Path=/",
+    "SameSite=Lax",
+    `Max-Age=${Math.floor(ADMIN_SESSION_TTL_MS / 1000)}`,
+    ...(isProdEnv ? ["Secure"] : []),
+  ].join("; ");
+}
+
+function clearAdminCookie() {
+  return [
+    "bl_admin=",
+    "HttpOnly",
+    "Path=/",
+    "SameSite=Lax",
+    "Max-Age=0",
+    ...(isProdEnv ? ["Secure"] : []),
+  ].join("; ");
+}
+
+function buildAdminLivePayload() {
+  const now = Date.now();
+  const metrics = readMetrics();
+  const users = Object.values(readUsers()).filter((u) => u && u.email);
+  const activeWindowMs = 15 * 60 * 1000;
+  const dayMs = 24 * 60 * 60 * 1000;
+
+  const userRows = users.map((u) => {
+    const view = publicUserView(u);
+    const lastSeenAt = Number(u.lastSeenAt) || Number(u.lastLoginAt) || null;
+    const signedOut = u.isLoggedOut === true;
+    const status = signedOut
+      ? "signed_out"
+      : lastSeenAt && now - lastSeenAt <= activeWindowMs
+        ? "active_now"
+        : "seen";
+    return {
+      email: u.email,
+      fullName: u.fullName || "",
+      initials: computeInitials(u.fullName, u.email),
+      status,
+      lastSeenAt,
+      isLoggedOut: signedOut,
+      plan: view.plan,
+      trialDay: view.plan === "pro" ? null : Math.min(view.daysUsed, FREE_TRIAL_DAYS),
+      trialLimitDays: FREE_TRIAL_DAYS,
+      isTrialExpired: view.isTrialExpired,
+      loginCount: Number(u.loginCount) || 0,
+      scansCount: Number(u.scansCount) || 0,
+      age: u.age || null,
+      sex: u.sex || "",
+      joinedAt: Number(u.createdAt) || null,
+    };
+  }).sort((a, b) => (b.lastSeenAt || b.joinedAt || 0) - (a.lastSeenAt || a.joinedAt || 0));
+
+  const otpByEmail = Object.values(metrics.otpByEmail)
+    .filter((row) => row && row.email)
+    .map((row) => ({
+      email: row.email,
+      count: Number(row.count) || 0,
+      delivered: Number(row.delivered) || 0,
+      verified: Number(row.verified) || 0,
+      failed: Number(row.failed) || 0,
+      latestStatus: row.latestStatus || "",
+      latestAt: Number(row.latestAt) || null,
+    }))
+    .sort((a, b) => (b.latestAt || 0) - (a.latestAt || 0));
+
+  const scansFromUsers = userRows.reduce((sum, u) => sum + u.scansCount, 0);
+
+  return {
+    ok: true,
+    generatedAt: now,
+    storageNote: "Metrics reflect the current server instance and its local data files (data/users.json, data/metrics.json). On Render Free Tier they can reset when the instance sleeps, restarts, or redeploys. Permanent history needs an external PostgreSQL database (Supabase/Neon) via DATABASE_URL plus a code migration — see the checklist below. Setting DATABASE_URL alone does nothing today.",
+    kpis: {
+      totalUsers: userRows.length,
+      proUsers: userRows.filter((u) => u.plan === "pro").length,
+      freeUsers: userRows.filter((u) => u.plan !== "pro").length,
+      activeNow: userRows.filter((u) => u.status === "active_now").length,
+      active24h: userRows.filter((u) => !u.isLoggedOut && u.lastSeenAt && now - u.lastSeenAt <= dayMs).length,
+      otpRequests: Number(metrics.counters.otpRequests) || 0,
+      uniqueOtpEmails: otpByEmail.length,
+      otpDeliveredGmail: Number(metrics.counters.otpDeliveredGmail) || 0,
+      otpVerified: Number(metrics.counters.otpVerified) || 0,
+      otpFailed: Number(metrics.counters.otpFailed) || 0,
+      foodScans: Math.max(Number(metrics.counters.foodScans) || 0, scansFromUsers),
+      botBlocked: Number(metrics.counters.botBlocked) || 0,
+    },
+    users: userRows,
+    otpByEmail,
+    events: metrics.events.slice(-100).reverse().map((event) => ({
+      id: event.id || "",
+      type: ADMIN_EVENT_TYPES.has(event.type) ? event.type : "EVENT",
+      email: event.email || "",
+      status: scrubAdminText(event.status || "", 48),
+      reason: scrubAdminText(event.reason || "", 120),
+      at: Number(event.at) || null,
+    })),
+  };
 }
 
 function computeInitials(fullName, email) {
@@ -583,8 +916,9 @@ function verifyBotToken(req, token) {
   }
 }
 
-function recordBotBlock(req, reason) {
+function recordBotBlock(req, reason, email = "") {
   console.warn(`[BiteLens BotGuard] Blocked request (${sanitizeLogText(reason)}) from ${getClientIp(req)}`);
+  recordAdminEvent("BOT_BLOCKED", email, "blocked", reason);
 }
 
 function jailBotIp(req) {
@@ -718,6 +1052,7 @@ function sanitizeLogText(msg) {
     SESSION_SECRET,
     BREVO_API_KEY,
     RESEND_API_KEY,
+    ADMIN_DASHBOARD_KEY,
   ]) {
     if (secretVal) {
       out = out.split(secretVal).join("[REDACTED]");
@@ -861,6 +1196,84 @@ const server = http.createServer(async (req, res) => {
     const reqPath = (req.url || "/").split("?")[0];
     if (reqPath === "/healthz" || reqPath === "/api/health" || reqPath === "/health") return send(res, 200, { status: "ok" });
 
+    // --- Owner Admin Dashboard ---
+    if ((req.method === "GET" || req.method === "HEAD") && (reqPath === "/admin" || reqPath === "/admin.html")) {
+      const adminHtmlPath = path.join(PUBLIC_DIR, "admin.html");
+      let adminHtml;
+      try {
+        adminHtml = fs.readFileSync(adminHtmlPath);
+      } catch {
+        return send(res, 404, "Not found", "text/plain");
+      }
+      res.writeHead(200, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Robots-Tag": "noindex, nofollow",
+        "Content-Security-Policy": ADMIN_CONTENT_SECURITY_POLICY,
+        "Content-Length": adminHtml.length,
+        ...getSecurityHeaders(),
+      });
+      return res.end(req.method === "HEAD" ? undefined : adminHtml);
+    }
+
+    if (reqPath.startsWith("/api/admin/")) {
+      const adminHeaders = { "Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow" };
+
+      if (req.method === "POST" && reqPath === "/api/admin/login") {
+        if (!isSameOriginRequest(req)) {
+          return sendJsonWithHeaders(res, 403, { error: "Cross-origin request blocked." }, adminHeaders);
+        }
+        if (!isAdminConfigured()) {
+          return sendJsonWithHeaders(res, 503, { error: "Admin dashboard is not configured. Set ADMIN_DASHBOARD_KEY (minimum 8 characters) on the server." }, adminHeaders);
+        }
+        const lockoutRemainingMs = adminLoginLockoutRemainingMs(req);
+        if (lockoutRemainingMs > 0) {
+          return sendJsonWithHeaders(res, 429, { error: "Too many incorrect admin key attempts. This IP is temporarily locked out — please try again in 15 minutes." }, {
+            ...adminHeaders,
+            "Retry-After": String(Math.ceil(lockoutRemainingMs / 1000)),
+          });
+        }
+        if (isSlidingWindowLimited(adminLoginHits, getClientIp(req), 10, 15 * 60 * 1000)) {
+          return sendJsonWithHeaders(res, 429, { error: "Too many admin login attempts. Please wait 15 minutes and try again." }, { ...adminHeaders, "Retry-After": String(15 * 60) });
+        }
+        let payload;
+        try {
+          payload = JSON.parse(await readBody(req, 16 * 1024));
+        } catch {
+          return sendJsonWithHeaders(res, 400, { error: "Invalid request payload." }, adminHeaders);
+        }
+        if (!adminKeyMatches(payload?.key)) {
+          recordAdminLoginFailure(req);
+          return sendJsonWithHeaders(res, 401, { error: "Incorrect admin key." }, adminHeaders);
+        }
+        clearAdminLoginFailures(req);
+        return sendJsonWithHeaders(res, 200, { ok: true }, {
+          ...adminHeaders,
+          "Set-Cookie": buildAdminCookie(signAdminSession()),
+        });
+      }
+
+      if (req.method === "POST" && reqPath === "/api/admin/logout") {
+        if (!isSameOriginRequest(req)) {
+          return sendJsonWithHeaders(res, 403, { error: "Cross-origin request blocked." }, adminHeaders);
+        }
+        return sendJsonWithHeaders(res, 200, { ok: true }, {
+          ...adminHeaders,
+          "Set-Cookie": clearAdminCookie(),
+        });
+      }
+
+      if (req.method === "GET" && reqPath === "/api/admin/live") {
+        const cookies = parseCookies(req);
+        if (!verifyAdminSession(cookies.bl_admin)) {
+          return sendJsonWithHeaders(res, 401, { error: "Admin login required." }, adminHeaders);
+        }
+        return sendJsonWithHeaders(res, 200, buildAdminLivePayload(), adminHeaders);
+      }
+
+      return sendJsonWithHeaders(res, 404, { error: "Not found." }, adminHeaders);
+    }
+
     // --- Bot Challenge Token Route ---
     if (req.method === "GET" && reqPath === "/api/bot-token") {
       if (isSlidingWindowLimited(botTokenIpHits, getClientIp(req), 120, OTP_WINDOW_MS)) {
@@ -884,14 +1297,15 @@ const server = http.createServer(async (req, res) => {
           botToken,
         }, { "Cache-Control": "no-store" });
       }
-      const ver = Number(user.tokenVersion) || 0;
-      const refreshedToken = signSession(user.email, ver, user);
+      const activeUser = updateUserActivity(user.email) || user;
+      const ver = Number(activeUser.tokenVersion) || 0;
+      const refreshedToken = signSession(activeUser.email, ver, activeUser);
       return sendJsonWithHeaders(res, 200, {
         authenticated: true,
         gmailConfigured: GMAIL_CONFIGURED,
         botToken,
-        user: publicUserView(user),
-        rememberToken: signRememberToken(user.email, ver, user),
+        user: publicUserView(activeUser),
+        rememberToken: signRememberToken(activeUser.email, ver, activeUser),
       }, { "Set-Cookie": buildSessionCookie(refreshedToken), "Cache-Control": "no-store" });
     }
 
@@ -943,9 +1357,13 @@ const server = http.createServer(async (req, res) => {
         lastSentAt: Date.now(),
         attempts: 0,
       });
+      recordAdminEvent("OTP_REQUESTED", email, "requested");
 
       try {
         const mailResult = await sendOtpEmail(email, code);
+        if (mailResult.delivery === "gmail") {
+          recordAdminEvent("OTP_SENT_GMAIL", email, "sent_gmail");
+        }
         return send(res, 200, {
           ok: true,
           email,
@@ -957,6 +1375,7 @@ const server = http.createServer(async (req, res) => {
       } catch (err) {
         const safeMsg = sanitizeLogText(err && err.message);
         console.error("[BiteLens Auth] Failed to send OTP email:", safeMsg);
+        recordAdminEvent("OTP_FAILED", email, "failed");
         otpStore.delete(email);
         return send(res, 502, { error: `Could not send email OTP: ${safeMsg}` });
       }
@@ -1005,7 +1424,9 @@ const server = http.createServer(async (req, res) => {
       }
 
       otpStore.delete(email);
-      const user = getOrCreateUser(email);
+      getOrCreateUser(email);
+      const user = updateUserActivity(email, { login: true }) || getOrCreateUser(email);
+      recordAdminEvent("OTP_VERIFIED", email, "verified");
       const ver = Number(user.tokenVersion) || 0;
       const token = signSession(email, ver, user);
 
@@ -1038,7 +1459,7 @@ const server = http.createServer(async (req, res) => {
       if (parsed.ver !== currentVer) {
         return send(res, 401, { error: "Session was signed out. Please verify with your email." });
       }
-      const activeUser = user;
+      const activeUser = updateUserActivity(parsed.email) || user;
       const token = signSession(parsed.email, currentVer, activeUser);
       return sendJsonWithHeaders(res, 200, {
         ok: true,
@@ -1079,6 +1500,7 @@ const server = http.createServer(async (req, res) => {
       target.age = ageNum;
       target.sex = cleanSex;
       target.lastSeenAt = Date.now();
+      if (!target.lastLoginAt) target.lastLoginAt = target.lastSeenAt;
       target.isLoggedOut = false;
       users[user.email] = target;
       writeUsers(users);
@@ -1104,6 +1526,7 @@ const server = http.createServer(async (req, res) => {
         target.lastSeenAt = Date.now();
         users[user.email] = target;
         writeUsers(users);
+        recordAdminEvent("LOGOUT", user.email, "signed_out");
       }
       const clearCookie = [
         "bl_session=",
@@ -1169,6 +1592,7 @@ const server = http.createServer(async (req, res) => {
             users[user.email].isLoggedOut = false;
             writeUsers(users);
           }
+          recordAdminEvent("FOOD_SCAN", user.email, "completed");
           if (!isPro) {
             delete result.oilAnalysis;
             result.oilLocked = true;
