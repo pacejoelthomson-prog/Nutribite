@@ -1641,10 +1641,12 @@ const server = http.createServer(async (req, res) => {
       const etag = `W/"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
       const lastModified = stat.mtime.toUTCString();
 
-      // Caching header policy: on localhost/development, avoid aggressive immutable caching
+      // Caching header policy: never lock JS/CSS for 1 year so updates take effect immediately
       let cacheControl;
       if (!isProd || ext === ".html") {
         cacheControl = "no-cache, no-store, must-revalidate";
+      } else if (ext === ".js" || ext === ".css") {
+        cacheControl = "public, max-age=300, must-revalidate";
       } else if (queryString && /(?:^|[?&])v=/.test(queryString)) {
         cacheControl = "public, max-age=31536000, immutable";
       } else if (/\.(webp|avif|png|jpe?g|ico|woff2?|ttf)$/.test(ext)) {
