@@ -26,16 +26,6 @@ const USERS_FILE = path.join(DATA_DIR, "users.json");
 const METRICS_FILE = path.join(DATA_DIR, "metrics.json");
 const SECRET_FILE = path.join(DATA_DIR, "secret.key");
 const ADMIN_DASHBOARD_KEY = (process.env.ADMIN_DASHBOARD_KEY || "").trim();
-const OWNER_EMAILS = new Set(
-  (process.env.OWNER_EMAILS || "")
-    .split(",")
-    .map((s) => s.trim().toLowerCase())
-    .filter(Boolean)
-);
-
-function isOwnerEmail(email) {
-  return OWNER_EMAILS.has(String(email || "").trim().toLowerCase());
-}
 
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 
@@ -362,7 +352,24 @@ function writeJsonAtomic(filePath, data) {
   fs.renameSync(tmpFile, filePath);
 }
 
-function readUsers() {
+// --- Storage layer: PostgreSQL when DATABASE_URL is set, JSON files otherwise ---
+// The rest of the server uses synchronous readUsers/writeUsers/readMetrics/
+// writeMetrics. In PostgreSQL mode those operate on an in-memory cache that is
+// loaded before the server starts listening, with every write queued through
+// to the database (serialized, retried once). JSON files are still written as
+// a local backup. Without DATABASE_URL behaviour is exactly as before.
+const DATABASE_URL = (process.env.DATABASE_URL || "").trim();
+let storageMode = "json"; // "json" | "postgresql"
+let pgPool = null;
+let usersCache = null;
+let metricsCache = null;
+let pgWriteQueue = Promise.resolve();
+
+function cloneJson(value) {
+  return JSON.parse(JSON.stringify(value));
+}
+
+function readUsersFromDisk() {
   try {
     if (!fs.existsSync(USERS_FILE)) return {};
     return JSON.parse(fs.readFileSync(USERS_FILE, "utf8")) || {};
@@ -371,8 +378,168 @@ function readUsers() {
   }
 }
 
+function readUsers() {
+  if (storageMode === "postgresql" && usersCache) return cloneJson(usersCache);
+  return readUsersFromDisk();
+}
+
+function enqueuePgWrite(label, task) {
+  pgWriteQueue = pgWriteQueue.then(async () => {
+    try {
+      await task();
+    } catch (firstError) {
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        await task();
+      } catch (secondError) {
+        // Never crash a request on a DB write failure; the in-memory cache and
+        // JSON backup still hold the data. Never log the connection string.
+        console.error(`[BiteLens DB] ${label} write failed: ${sanitizeLogText(secondError && secondError.message)}`);
+      }
+    }
+  });
+  return pgWriteQueue;
+}
+
+async function syncUsersToPg(usersSnapshot) {
+  const client = await pgPool.connect();
+  try {
+    await client.query("BEGIN");
+    const emails = Object.keys(usersSnapshot);
+    for (const email of emails) {
+      await client.query(
+        "INSERT INTO bitelens_users (email, data, updated_at) VALUES ($1, $2::jsonb, now()) " +
+          "ON CONFLICT (email) DO UPDATE SET data = EXCLUDED.data, updated_at = now()",
+        [email, JSON.stringify(usersSnapshot[email])]
+      );
+    }
+    if (emails.length) {
+      await client.query("DELETE FROM bitelens_users WHERE email <> ALL($1::text[])", [emails]);
+    } else {
+      await client.query("DELETE FROM bitelens_users");
+    }
+    await client.query("COMMIT");
+  } catch (e) {
+    try { await client.query("ROLLBACK"); } catch {}
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+async function syncMetricsToPg(metricsSnapshot) {
+  await pgPool.query(
+    "INSERT INTO bitelens_metrics (id, data, updated_at) VALUES (1, $1::jsonb, now()) " +
+      "ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()",
+    [JSON.stringify(metricsSnapshot)]
+  );
+}
+
 function writeUsers(users) {
+  if (storageMode === "postgresql") {
+    usersCache = cloneJson(users);
+    try { writeJsonAtomic(USERS_FILE, users); } catch {}
+    const snapshot = cloneJson(users);
+    enqueuePgWrite("users", () => syncUsersToPg(snapshot));
+    return;
+  }
   writeJsonAtomic(USERS_FILE, users);
+}
+
+function pgSslConfig(connectionString) {
+  let host = "";
+  let sslmode = "";
+  try {
+    const parsed = new URL(connectionString);
+    host = parsed.hostname.toLowerCase();
+    sslmode = (parsed.searchParams.get("sslmode") || "").toLowerCase();
+  } catch {}
+  const envSslMode = (process.env.PGSSLMODE || "").trim().toLowerCase();
+  const hosted = /(^|\.)supabase\.co$/.test(host) || /(^|\.)neon\.tech$/.test(host) || /(^|\.)render\.com$/.test(host);
+  if (sslmode === "disable" || envSslMode === "disable") return false;
+  if (sslmode || envSslMode === "require" || hosted) {
+    // Hosted Postgres poolers (Supabase/Neon/Render) present certificates that
+    // Node cannot verify against its default CA bundle, so verification is
+    // relaxed while the connection stays encrypted.
+    return { rejectUnauthorized: false };
+  }
+  return false;
+}
+
+async function initStorage() {
+  if (!DATABASE_URL) {
+    console.log("[BiteLens DB] DATABASE_URL not set — using local JSON storage (data/users.json, data/metrics.json).");
+    return;
+  }
+  let lastError = null;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    try {
+      const { Pool } = require("pg");
+      pgPool = new Pool({
+        connectionString: DATABASE_URL,
+        ssl: pgSslConfig(DATABASE_URL),
+        max: 5,
+        idleTimeoutMillis: 30000,
+        connectionTimeoutMillis: 10000,
+      });
+      pgPool.on("error", (e) => {
+        console.error(`[BiteLens DB] Pool error: ${sanitizeLogText(e && e.message)}`);
+      });
+      await pgPool.query(
+        "CREATE TABLE IF NOT EXISTS bitelens_users (" +
+          "email TEXT PRIMARY KEY, data JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now())"
+      );
+      await pgPool.query(
+        "CREATE TABLE IF NOT EXISTS bitelens_metrics (" +
+          "id INT PRIMARY KEY CHECK (id = 1), data JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now())"
+      );
+      const userRows = await pgPool.query("SELECT email, data FROM bitelens_users");
+      const metricsRows = await pgPool.query("SELECT data FROM bitelens_metrics WHERE id = 1");
+
+      usersCache = {};
+      for (const row of userRows.rows) {
+        if (row && row.email && row.data) usersCache[row.email] = row.data;
+      }
+      metricsCache = metricsRows.rows.length ? normalizeMetrics(metricsRows.rows[0].data) : null;
+
+      // First DB start: migrate any existing local JSON data into PostgreSQL.
+      if (!userRows.rows.length) {
+        const diskUsers = readUsersFromDisk();
+        if (Object.keys(diskUsers).length) {
+          usersCache = diskUsers;
+          await syncUsersToPg(cloneJson(diskUsers));
+          console.log(`[BiteLens DB] Migrated ${Object.keys(diskUsers).length} user(s) from data/users.json to PostgreSQL.`);
+        }
+      }
+      if (!metricsCache) {
+        metricsCache = readMetricsFromDisk();
+        if (fs.existsSync(METRICS_FILE)) {
+          await syncMetricsToPg(cloneJson(metricsCache));
+          console.log("[BiteLens DB] Migrated metrics from data/metrics.json to PostgreSQL.");
+        }
+      }
+      storageMode = "postgresql";
+      console.log("[BiteLens DB] PostgreSQL storage active — users/metrics persist across restarts.");
+      return;
+    } catch (e) {
+      lastError = e;
+      if (pgPool) {
+        try { await pgPool.end(); } catch {}
+        pgPool = null;
+      }
+      if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
+    }
+  }
+  // Tradeoff: keep the site up on JSON rather than refusing to start. Data
+  // written during the outage lives in JSON/cache and migrates on a later
+  // successful DB start only if the DB tables are still empty.
+  storageMode = "json";
+  usersCache = null;
+  metricsCache = null;
+  console.error(
+    `[BiteLens DB] WARNING: DATABASE_URL is set but PostgreSQL is unreachable (${sanitizeLogText(lastError && lastError.message)}). ` +
+      "Falling back to local JSON storage so the site stays up; fix DATABASE_URL and redeploy for permanent history."
+  );
 }
 
 // --- Owner admin metrics (live server data only; never stores OTP codes/secrets) ---
@@ -403,23 +570,39 @@ function defaultMetrics() {
   };
 }
 
-function readMetrics() {
+function normalizeMetrics(parsed) {
+  const safe = parsed && typeof parsed === "object" ? parsed : {};
+  const base = defaultMetrics();
+  return {
+    version: 1,
+    counters: { ...base.counters, ...(safe.counters || {}) },
+    otpByEmail: safe.otpByEmail && typeof safe.otpByEmail === "object" ? safe.otpByEmail : {},
+    events: Array.isArray(safe.events) ? safe.events.slice(-ADMIN_EVENTS_CAP) : [],
+  };
+}
+
+function readMetricsFromDisk() {
   try {
     if (!fs.existsSync(METRICS_FILE)) return defaultMetrics();
-    const parsed = JSON.parse(fs.readFileSync(METRICS_FILE, "utf8")) || {};
-    const base = defaultMetrics();
-    return {
-      version: 1,
-      counters: { ...base.counters, ...(parsed.counters || {}) },
-      otpByEmail: parsed.otpByEmail && typeof parsed.otpByEmail === "object" ? parsed.otpByEmail : {},
-      events: Array.isArray(parsed.events) ? parsed.events.slice(-ADMIN_EVENTS_CAP) : [],
-    };
+    return normalizeMetrics(JSON.parse(fs.readFileSync(METRICS_FILE, "utf8")) || {});
   } catch {
     return defaultMetrics();
   }
 }
 
+function readMetrics() {
+  if (storageMode === "postgresql" && metricsCache) return cloneJson(metricsCache);
+  return readMetricsFromDisk();
+}
+
 function writeMetrics(metrics) {
+  if (storageMode === "postgresql") {
+    metricsCache = normalizeMetrics(cloneJson(metrics));
+    try { writeJsonAtomic(METRICS_FILE, metricsCache); } catch {}
+    const snapshot = cloneJson(metricsCache);
+    enqueuePgWrite("metrics", () => syncMetricsToPg(snapshot));
+    return;
+  }
   writeJsonAtomic(METRICS_FILE, metrics);
 }
 
@@ -659,7 +842,10 @@ function buildAdminLivePayload() {
   return {
     ok: true,
     generatedAt: now,
-    storageNote: "Metrics reflect the current server instance and its local data files (data/users.json, data/metrics.json). On Render Free Tier they can reset when the instance sleeps, restarts, or redeploys. Permanent history needs an external PostgreSQL database (Supabase/Neon) via DATABASE_URL plus a code migration — see the checklist below. Setting DATABASE_URL alone does nothing today.",
+    storage: storageMode,
+    storageNote: storageMode === "postgresql"
+      ? "Permanent history is active: users and metrics are stored in PostgreSQL (via DATABASE_URL) and survive Render sleeps, restarts, and redeploys."
+      : "Metrics reflect the current server instance and its local data files (data/users.json, data/metrics.json). On Render Free Tier they can reset when the instance sleeps, restarts, or redeploys. To make history permanent, add a PostgreSQL DATABASE_URL in Render Environment and redeploy — the code migration is already done, see the checklist below.",
     kpis: {
       totalUsers: userRows.length,
       proUsers: userRows.filter((u) => u.plan === "pro").length,
@@ -711,7 +897,7 @@ function getOrCreateUser(email, seed = null) {
   if (!users[key]) {
     users[key] = {
       email: key,
-      plan: isOwnerEmail(key) ? "pro" : "free",
+      plan: "free",
       createdAt: (seed && Number(seed.ca)) || Date.now(),
       lastLoginAt: null,
       lastSeenAt: null,
@@ -733,23 +919,18 @@ function getOrCreateUser(email, seed = null) {
     }
     changed = true;
   }
-  if (isOwnerEmail(key) && users[key].plan !== "pro") {
-    users[key].plan = "pro";
-    changed = true;
-  }
   if (changed) writeUsers(users);
   return users[key];
 }
 
 function publicUserView(u) {
-  const effectivePlan = isOwnerEmail(u.email) ? "pro" : (u.plan || "free");
   const daysUsed = Math.max(1, Math.floor((Date.now() - u.createdAt) / 86400000) + 1);
-  const daysRemaining = effectivePlan === "pro" ? null : Math.max(0, FREE_TRIAL_DAYS - daysUsed + 1);
-  const isTrialExpired = effectivePlan !== "pro" && daysUsed > FREE_TRIAL_DAYS;
+  const daysRemaining = u.plan === "pro" ? null : Math.max(0, FREE_TRIAL_DAYS - daysUsed + 1);
+  const isTrialExpired = u.plan !== "pro" && daysUsed > FREE_TRIAL_DAYS;
   const profileCompleted = Boolean(u.fullName && u.age && u.sex);
   return {
     email: u.email,
-    plan: effectivePlan,
+    plan: u.plan || "free",
     createdAt: u.createdAt,
     daysUsed,
     daysRemaining,
@@ -1727,6 +1908,13 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, "0.0.0.0", () => {
-  console.log(`\n🔍  BiteLens running at http://localhost:${PORT}\n`);
-});
+initStorage()
+  .catch((e) => {
+    console.error(`[BiteLens DB] Storage init failed: ${sanitizeLogText(e && e.message)} — continuing with JSON storage.`);
+    storageMode = "json";
+  })
+  .finally(() => {
+    server.listen(PORT, "0.0.0.0", () => {
+      console.log(`\n🔍  BiteLens running at http://localhost:${PORT} (storage: ${storageMode})\n`);
+    });
+  });

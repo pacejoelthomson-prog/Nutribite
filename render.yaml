@@ -15,7 +15,7 @@ services:
         generateValue: true
       - key: ADMIN_DASHBOARD_KEY
         sync: false
-      - key: OWNER_EMAILS
+      - key: DATABASE_URL
         sync: false
       - key: GMAIL_WEBHOOK_URL
         sync: false
