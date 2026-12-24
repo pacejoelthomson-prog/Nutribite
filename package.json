@@ -18,7 +18,6 @@
     "terser": "^5.51.2"
   },
   "dependencies": {
-    "nodemailer": "^10.6.6",
-    "pg": "^8.23.1"
+    "nodemailer": "^10.6.6"
   }
 }

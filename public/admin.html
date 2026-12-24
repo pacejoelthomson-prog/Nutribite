@@ -120,7 +120,7 @@
         <ol>
           <li>Create a free PostgreSQL database (for example Supabase or Neon) and copy its pooled connection string, keeping SSL on (<code>sslmode=require</code>).</li>
           <li>In Render Dashboard → your service → Environment, add it as <code>DATABASE_URL</code>. Never commit the real value to GitHub.</li>
-          <li>Redeploy (Render does this automatically after saving). The code migration is already done: on startup the server creates its tables, migrates any existing <code>data/users.json</code> / <code>data/metrics.json</code> rows, and this note switches to “Permanent history is active”. Without <code>DATABASE_URL</code> it keeps using local JSON files.</li>
+          <li>Then a code migration is still required: replace the <code>data/users.json</code> and <code>data/metrics.json</code> reads/writes in <code>server.js</code> with database tables/queries, migrate any existing JSON rows, and test that data survives a restart. Setting <code>DATABASE_URL</code> alone does nothing today.</li>
           <li>Keep <code>ADMIN_DASHBOARD_KEY</code> and a fixed <code>SESSION_SECRET</code> (16+ characters) in Render Environment so admin/user sessions also survive restarts.</li>
         </ol>
       </div>
